@@ -180,6 +180,19 @@
         target = "hello";
       };
 
+      # `all` is a phony target, so its files are collected into one output.
+      example-cmake-collect = self.mkCMakePackage {
+        name = "example-cmake-collect";
+        src = ./examples/cmake;
+        targets = [ "all" ];
+      };
+
+      example-cmake-install = self.mkCMakePackage {
+        name = "example-cmake-install";
+        src = ./examples/cmake-install;
+        install = true;
+      };
+
       example-nix = self.callPackage ./examples/nix { src = inputs.nix; };
     };
 

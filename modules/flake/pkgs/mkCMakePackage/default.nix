@@ -11,16 +11,35 @@
 
 { name ? "${args'.pname}-${args'.version}"
 , src
-, target
+  # Build one ninja target that produces a single file. `passthru.target`
+  # is the directory with that file at its build path.
+, target ? null
+  # Build these targets and collect the files they stand for into
+  # `passthru.target`, each at its build path.
+, targets ? null
+  # Build `targets` (default: all) and run `cmake --install` into
+  # `passthru.target`.
+, install ? false
 , cmakeFlags ? [ ]
 , nativeBuildInputs ? [ ]
 , ...
 }@args':
 
-let
-  normalizedTarget = builtins.replaceStrings ["/"] ["-"] target;
+assert lib.assertMsg (install || (target == null) != (targets == null))
+  "mkCMakePackage: set exactly one of `target`, `targets` and `install`";
 
-  ninjaDrv = stdenv.mkDerivation (args' // {
+let
+  buildTargets =
+    if targets != null then targets
+    else if install then [ "all" ]
+    else [ target ];
+
+  # The output of the final derivation that holds the result.
+  outputName =
+    if install || targets != null then "out"
+    else builtins.replaceStrings ["/"] ["-"] target;
+
+  ninjaDrv = stdenv.mkDerivation (builtins.removeAttrs args' [ "target" "targets" "install" ] // {
     name = "${name}.drv";
 
     # See mkMesonPackage: stdenv's `genericBuild` assumes `out` is set, but
@@ -51,6 +70,24 @@ let
       # scan their object files for includes in a separate derivation. The
       # final target then has no fixed derivation to hand out.
       "-DCMAKE_LINK_DEPENDS_USE_LINKER=OFF"
+      # The setup hook passes absolute install directories below `$out`,
+      # which doesn't exist here. Relative ones follow `cmake --install
+      # --prefix`.
+      "-DCMAKE_INSTALL_BINDIR=bin"
+      "-DCMAKE_INSTALL_SBINDIR=sbin"
+      "-DCMAKE_INSTALL_INCLUDEDIR=include"
+      "-DCMAKE_INSTALL_MANDIR=share/man"
+      "-DCMAKE_INSTALL_INFODIR=share/info"
+      "-DCMAKE_INSTALL_DOCDIR=share/doc/${name}"
+      "-DCMAKE_INSTALL_LIBDIR=lib"
+      "-DCMAKE_INSTALL_LIBEXECDIR=libexec"
+      "-DCMAKE_INSTALL_LOCALEDIR=share/locale"
+    ] ++ lib.optionals install [
+      # nix-ninja points the RPATH of built files at the store paths of the
+      # libraries they need, so `cmake --install` couldn't find the build
+      # tree RPATH it wants to replace. Link with the install RPATH instead.
+      "-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON"
+      "-DCMAKE_INSTALL_RPATH=\$ORIGIN/../lib"
     ] ++ cmakeFlags;
 
     preConfigure = ''
@@ -60,7 +97,7 @@ let
 
     buildPhase = ''
       runHook preBuild
-      nix-ninja ${lib.escapeShellArg target}
+      nix-ninja ${lib.escapeShellArgs buildTargets}
       runHook postBuild
     '';
 
@@ -76,8 +113,13 @@ let
     outputHashAlgo = "sha256";
 
     passthru = {
-      target = builtins.outputOf ninjaDrv.outPath normalizedTarget;
+      target = builtins.outputOf ninjaDrv.outPath outputName;
     };
+  } // lib.optionalAttrs install {
+    # Runs in the derivation that collects the build, where `$out` is set.
+    NIX_NINJA_INSTALL = ''${cmake}/bin/cmake --install . --prefix "$out"'';
+  } // lib.optionalAttrs (targets != null && !install) {
+    NIX_NINJA_COLLECT = "true";
   });
 
 in ninjaDrv

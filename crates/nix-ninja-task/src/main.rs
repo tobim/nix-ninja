@@ -5,7 +5,8 @@ use nix_ninja_task::derived_file::{create_symlinks, DerivedFile};
 use nix_ninja_task::patchelf;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[derive(Parser)]
@@ -23,12 +24,23 @@ pub struct Cli {
     #[arg(long)]
     pub description: Option<String>,
 
+    /// Directory tree to copy to the parent of the build directory before
+    /// linking the inputs, such as the source tree as it was after
+    /// configuring.
+    #[arg(long)]
+    pub source: Option<PathBuf>,
+
+    /// Directory in which to replace symlinks into the store with copies of
+    /// their targets after the command ran, for example an install prefix.
+    #[arg(long)]
+    pub materialize: Option<PathBuf>,
+
     // Encoded derived files to prepare the source directory.
-    #[arg(long, env = "NIX_NINJA_INPUTS")]
+    #[arg(long, env = "NIX_NINJA_INPUTS", default_value = "")]
     pub inputs: String,
 
     // Encoded derived files that build outputs should be copied to.
-    #[arg(long, env = "NIX_NINJA_OUTPUTS")]
+    #[arg(long, env = "NIX_NINJA_OUTPUTS", default_value = "")]
     pub outputs: String,
 
     // Command to run.
@@ -37,6 +49,19 @@ pub struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+
+    if let Some(source) = &cli.source {
+        let parent = cli
+            .build_dir
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("build directory has no parent"))?;
+        copy_tree(source, parent)?;
+        println!(
+            "nix-ninja-task: Copied {} to {}",
+            source.display(),
+            parent.display()
+        );
+    }
 
     fs::create_dir_all(&cli.build_dir)?;
     std::env::set_current_dir(&cli.build_dir)?;
@@ -59,7 +84,8 @@ fn main() -> Result<()> {
     // symlinked while preserving the original directory hierarchy of the
     // sources. This ensures relative includes and other path-dependent
     // references remain valid.
-    create_symlinks(&cli.build_dir, &cli.store_dir, inputs, false)?;
+    // Inputs may replace files of a copied source tree.
+    create_symlinks(&cli.build_dir, &cli.store_dir, inputs, cli.source.is_some())?;
     println!(
         "nix-ninja-task: Setup source directory in {}",
         cli.build_dir.display()
@@ -97,6 +123,66 @@ fn main() -> Result<()> {
     );
     copy_outputs_to_placeholders(&cli.store_dir, &outputs)?;
 
+    if let Some(dir) = &cli.materialize {
+        let root = fs::canonicalize(dir)?;
+        materialize_store_symlinks(cli.store_dir.to_path(), &root, &root)?;
+    }
+
+    Ok(())
+}
+
+/// Copies a directory tree, keeping symlinks and making everything writable,
+/// because the copy is the working tree of the command.
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if file_type.is_symlink() {
+            symlink(fs::read_link(&from)?, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+            let mut permissions = fs::metadata(&to)?.permissions();
+            permissions.set_mode(permissions.mode() | 0o200);
+            fs::set_permissions(&to, permissions)?;
+        }
+    }
+    Ok(())
+}
+
+/// Replaces symlinks under `dir` that point into the store outside of `root`
+/// with copies of their targets.
+///
+/// Inputs are symlinks into the store, and tools like `cmake --install` copy
+/// a symlink as a symlink. The result must contain the files themselves.
+/// Symlinks within `root`, such as `libfoo.so -> libfoo.so.1`, stay.
+fn materialize_store_symlinks(store_dir: &Path, root: &Path, dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_symlink() {
+            let Ok(target) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !target.starts_with(store_dir) || target.starts_with(root) {
+                continue;
+            }
+            fs::remove_file(&path)?;
+            if target.is_dir() {
+                copy_tree(&target, &path)?;
+            } else {
+                fs::copy(&target, &path)?;
+            }
+        } else if metadata.is_dir() {
+            materialize_store_symlinks(store_dir, root, &path)?;
+        }
+    }
     Ok(())
 }
 

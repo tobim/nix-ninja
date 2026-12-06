@@ -1,6 +1,7 @@
 use crate::task;
 use anyhow::bail;
 use anyhow::{anyhow, Result};
+use harmonia_store_derivation::derived_path::SingleDerivedPath;
 use harmonia_store_path::StoreDir;
 use n2::densemap::DenseMap;
 use n2::graph::{Build, BuildId, FileId, Graph};
@@ -10,6 +11,14 @@ use nix_ninja_task::derived_file::DerivedFile;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// The files a build produced.
+pub struct BuildOutput {
+    /// The files the requested targets resolve to.
+    pub targets: Vec<DerivedFile>,
+    /// Every file that a build step of the requested targets produces.
+    pub built: Vec<DerivedFile>,
+}
 
 pub struct BuildConfig {
     pub build_dir: PathBuf,
@@ -22,7 +31,7 @@ pub fn build(
     targets: Vec<String>,
     config: BuildConfig,
     rpc_client: &Arc<BuilderRpcClient>,
-) -> Result<Vec<DerivedFile>> {
+) -> Result<BuildOutput> {
     if targets.is_empty() {
         // TODO: Build the default targets like ninja does.
         bail!("no targets given");
@@ -72,7 +81,21 @@ pub fn build(
     }
     let mut outputs: Vec<DerivedFile> = outputs.into_values().collect();
     outputs.sort();
-    Ok(outputs)
+
+    // Aliases of an output share its file, so deduplicate by build path.
+    let mut built: HashMap<PathBuf, DerivedFile> = HashMap::new();
+    for derived_file in runner.derived_files.values() {
+        if matches!(derived_file.derived_path, SingleDerivedPath::Built { .. }) {
+            built.insert(derived_file.build_path.clone(), derived_file.clone());
+        }
+    }
+    let mut built: Vec<DerivedFile> = built.into_values().collect();
+    built.sort();
+
+    Ok(BuildOutput {
+        targets: outputs,
+        built,
+    })
 }
 
 fn load_file(build_filename: &str) -> Result<load::Loader> {

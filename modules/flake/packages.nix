@@ -28,6 +28,8 @@
       example-run-script = pkgs.example-run-script.target;
       example-dynamic-deps = pkgs.example-dynamic-deps.target;
       example-cmake = pkgs.example-cmake.target;
+      example-cmake-collect = pkgs.example-cmake-collect.target;
+      example-cmake-install = pkgs.example-cmake-install.target;
       example-nix = pkgs.example-nix.target;
     };
 

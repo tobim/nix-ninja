@@ -1,11 +1,12 @@
-use crate::build::{self, BuildConfig};
+use crate::build::{self, BuildConfig, BuildOutput};
+use crate::collect::{self, Collect};
 use crate::local;
 use crate::subtool::dynamic_task;
 use anyhow::{anyhow, Context as _, Result};
 use clap::Parser;
 use harmonia_store_derivation::derivation::OutputPathName;
 use harmonia_store_derivation::derived_path::{OutputName, SingleDerivedPath};
-use harmonia_store_path::StoreDir;
+use harmonia_store_path::{StoreDir, StorePath};
 use nix_builder_rpc_client::{aterm, BuilderRpcClient};
 use nix_ninja_task::derived_file::DerivedFile;
 use std::sync::Arc;
@@ -56,6 +57,15 @@ pub struct Cli {
     #[arg(long, default_value = "false", env = "NIX_NINJA_DRV", hide = true)]
     pub is_output_derivation: bool,
 
+    /// Inside a derivation, collect the files of all targets into one output
+    #[arg(long, default_value = "false", env = "NIX_NINJA_COLLECT", hide = true)]
+    pub collect: bool,
+
+    /// Inside a derivation, run COMMAND in the build tree with every built
+    /// file to fill the output `$out`, e.g. `cmake --install . --prefix "$out"`
+    #[arg(long, value_name = "COMMAND", env = "NIX_NINJA_INSTALL", hide = true)]
+    pub install: Option<String>,
+
     /// Target to build (only used with certain subtools)
     #[arg(trailing_var_arg = true)]
     pub targets: Vec<String>,
@@ -82,16 +92,56 @@ pub fn run() -> Result<()> {
         return subtool(&build_dir, &cli.store_dir, &tool, cli.targets.clone());
     }
 
+    if !cli.is_output_derivation && (cli.collect || cli.install.is_some()) {
+        return Err(anyhow!(
+            "collecting and installing work only inside a derivation"
+        ));
+    }
+
     let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
-    let derived_files = build(&cli, &build_dir, &rpc_client)?;
+    let output = build(&cli, &build_dir, &rpc_client)?;
     if cli.is_output_derivation {
-        // TODO: Aggregate several files into one output.
-        let derived_file = single_file(&cli.targets, &derived_files)?;
-        submit_outer_output(&cli.store_dir, derived_file, &rpc_client)?;
+        let final_drv = if let Some(command) = &cli.install {
+            collect::collect_derivation(
+                &rpc_client,
+                &cli.store_dir,
+                &build_dir,
+                &output.built,
+                Collect::Install { command },
+            )?
+        } else if cli.collect {
+            collect::collect_derivation(
+                &rpc_client,
+                &cli.store_dir,
+                &build_dir,
+                &output.targets,
+                Collect::Copy,
+            )?
+        } else {
+            building_drv(single_file(&cli.targets, &output.targets)?)?
+        };
+        submit_outer_output(&cli.store_dir, &final_drv, &rpc_client)?;
     } else {
-        local::symlink_derived_files(&rpc_client, &cli.store_dir, &build_dir, &derived_files)?;
+        local::symlink_derived_files(&rpc_client, &cli.store_dir, &build_dir, &output.targets)?;
     }
     Ok(())
+}
+
+/// Returns the derivation that builds a file.
+fn building_drv(derived_file: &DerivedFile) -> Result<StorePath> {
+    // When the last step needed dependency discovery, the derivation that
+    // builds the file is itself an output of the discovery derivation, so
+    // there is no fixed derivation to submit.
+    if let SingleDerivedPath::Built { drv_path, .. } = &derived_file.derived_path {
+        if !matches!(**drv_path, SingleDerivedPath::Opaque(_)) {
+            return Err(anyhow!(
+                "{} is built by a derivation that only exists after dependency \
+                 discovery, so it can't be the output of the outer derivation",
+                derived_file.build_path.display()
+            ));
+        }
+    }
+    Ok(derived_file.derived_path.root_path().clone())
 }
 
 fn single_file<'a>(
@@ -111,22 +161,9 @@ fn single_file<'a>(
 /// `outputPathName`; legacy mode copies the drv into `$out`.
 fn submit_outer_output(
     store_dir: &StoreDir,
-    derived_file: &DerivedFile,
+    final_drv: &StorePath,
     rpc_client: &Arc<BuilderRpcClient>,
 ) -> Result<()> {
-    // When the last step needed dependency discovery, the derivation that
-    // builds the target is itself an output of the discovery derivation, so
-    // there is no fixed derivation to submit.
-    if let SingleDerivedPath::Built { drv_path, .. } = &derived_file.derived_path {
-        if !matches!(**drv_path, SingleDerivedPath::Opaque(_)) {
-            return Err(anyhow!(
-                "{} is built by a derivation that only exists after dependency \
-                 discovery, so it can't be the output of the outer derivation",
-                derived_file.build_path.display()
-            ));
-        }
-    }
-    let final_drv = derived_file.derived_path.root_path();
     let final_drv_path = final_drv.to_absolute_path(store_dir);
 
     let outer_name = env::var("name")
@@ -154,11 +191,7 @@ fn submit_outer_output(
     Ok(())
 }
 
-fn build(
-    cli: &Cli,
-    build_dir: &Path,
-    rpc_client: &Arc<BuilderRpcClient>,
-) -> Result<Vec<DerivedFile>> {
+fn build(cli: &Cli, build_dir: &Path, rpc_client: &Arc<BuilderRpcClient>) -> Result<BuildOutput> {
     let config = BuildConfig {
         build_dir: build_dir.to_path_buf(),
         store_dir: cli.store_dir.clone(),
@@ -198,8 +231,8 @@ fn subtool(
         "drv" => {
             let cli = Cli::parse();
             let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
-            let derived_files = build(&cli, build_dir, &rpc_client)?;
-            let derived_file = single_file(&cli.targets, &derived_files)?;
+            let output = build(&cli, build_dir, &rpc_client)?;
+            let derived_file = single_file(&cli.targets, &output.targets)?;
             let drv_path = derived_file.derived_path.root_path();
             let bytes = rpc_client.clone_drv(drv_path).ok_or_else(|| {
                 anyhow!(

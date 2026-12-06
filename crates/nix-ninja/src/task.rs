@@ -123,12 +123,7 @@ impl Runner {
         rpc_client: Arc<BuilderRpcClient>,
         config: RunnerConfig,
     ) -> Result<Self> {
-        let store_dir_str = config.store_dir.to_string();
-        let pattern = format!(
-            r"{}\/[a-z0-9]{{32}}-[0-9a-zA-Z\+\-\._\?=]+",
-            regex::escape(&store_dir_str)
-        );
-        let store_regex = Regex::new(&pattern)?;
+        let store_regex = store_path_regex(&config.store_dir)?;
 
         let mut wrapper_vars = HashMap::new();
         for (key, value) in env::vars() {
@@ -911,7 +906,16 @@ fn which_store_path_opt(store_dir: &StoreDir, binary_name: &str) -> Result<Optio
         .map(Some)
 }
 
-fn extract_store_paths(
+/// Matches store paths, such as those in a command line.
+pub fn store_path_regex(store_dir: &StoreDir) -> Result<Regex> {
+    let pattern = format!(
+        r"{}\/[a-z0-9]{{32}}-[0-9a-zA-Z\+\-\._\?=]+",
+        regex::escape(store_dir.as_ref())
+    );
+    Ok(Regex::new(&pattern)?)
+}
+
+pub fn extract_store_paths(
     store_dir: &StoreDir,
     store_regex: &Regex,
     s: &str,

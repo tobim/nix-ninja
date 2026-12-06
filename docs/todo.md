@@ -20,21 +20,29 @@
   - A phony output resolves to the union of the files its inputs resolve to.
   - Multiple targets work locally. Inside a derivation they must still
     resolve to a single file.
-- [ ] Aggregate multiple targets into one output inside a derivation
-  - Until then, `passthru.target` of mkMesonPackage and mkCMakePackage names
-    the output after the target, so the target can't be a phony alias such as
-    CMake's `hello` for `bin/hello`.
-  - The target's own build step can't need dependency discovery either,
+- [x] Aggregate multiple targets into one output inside a derivation
+  - `--collect` (`NIX_NINJA_COLLECT`) copies the files of all targets into
+    one output, so targets may be phony, e.g. `all`. mkCMakePackage exposes
+    it as `targets`; mkMesonPackage doesn't yet.
+  - `--install` (`NIX_NINJA_INSTALL`) runs a command, e.g. `cmake --install`,
+    in the build tree recreated from a snapshot of the configured source tree
+    and every built file. mkCMakePackage exposes it as `install`.
+  - A single `target`'s own build step can't need dependency discovery,
     because its derivation then only exists once discovery ran.
-- [ ] CMake support beyond mkCMakePackage's example
+- [ ] Install follow-ups
+  - The snapshot uploads the whole source tree a second time. Uploading
+    only what install scripts reference would need parsing them.
+  - Configure-time values of `CMAKE_INSTALL_PREFIX` are `/nonexistent`, so
+    projects that compile the prefix in see that.
+  - mkCMakePackage links with the install RPATH `$ORIGIN/../lib`, so
+    executables that the build itself runs can't find in-tree libraries.
+- [ ] CMake support beyond mkCMakePackage's examples
   - Configure-time files that embed absolute paths, such as `cmake -P`
     scripts, still refer to the configure directory.
   - `-isystem` include directories aren't scanned for dependencies.
   - Precompiled headers come in through `-include` of a file in
     `CMakeFiles/`, which isn't a build-directory input.
   - C++20 module scanning needs dyndep support; mkCMakePackage disables it.
-  - Installing, e.g. `cmake --install`, to collect binaries, libraries and
-    data into one output.
 - [ ] Depfile support
   - If depfile defined, add that as an additional output
   - Create virtual target of all depfiles to install locally into builddir

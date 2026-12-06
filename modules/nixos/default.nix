@@ -7,5 +7,7 @@
     nixosTests.nix-build-run-script = import ./tests/nix-build-run-script.nix;
     nixosTests.nix-build-dynamic-deps = import ./tests/nix-build-dynamic-deps.nix;
     nixosTests.nix-build-cmake = import ./tests/nix-build-cmake.nix;
+    nixosTests.nix-build-cmake-collect = import ./tests/nix-build-cmake-collect.nix;
+    nixosTests.nix-build-cmake-install = import ./tests/nix-build-cmake-install.nix;
   };
 }
