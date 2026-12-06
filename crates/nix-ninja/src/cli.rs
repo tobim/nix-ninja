@@ -83,13 +83,28 @@ pub fn run() -> Result<()> {
     }
 
     let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
-    let derived_file = build(&cli, &build_dir, &rpc_client)?;
+    let derived_files = build(&cli, &build_dir, &rpc_client)?;
     if cli.is_output_derivation {
-        submit_outer_output(&cli.store_dir, &derived_file, &rpc_client)?;
+        // TODO: Aggregate several files into one output.
+        let derived_file = single_file(&cli.targets, &derived_files)?;
+        submit_outer_output(&cli.store_dir, derived_file, &rpc_client)?;
     } else {
-        local::symlink_derived_files(&rpc_client, &cli.store_dir, &build_dir, &[derived_file])?;
+        local::symlink_derived_files(&rpc_client, &cli.store_dir, &build_dir, &derived_files)?;
     }
     Ok(())
+}
+
+fn single_file<'a>(
+    targets: &[String],
+    derived_files: &'a [DerivedFile],
+) -> Result<&'a DerivedFile> {
+    match derived_files {
+        [derived_file] => Ok(derived_file),
+        _ => Err(anyhow!(
+            "targets {targets:?} resolve to {} files, but exactly one is supported here",
+            derived_files.len()
+        )),
+    }
 }
 
 /// builder-rpc-v0 requires the submitted path's name to match the caller's
@@ -127,7 +142,11 @@ fn submit_outer_output(
     Ok(())
 }
 
-fn build(cli: &Cli, build_dir: &Path, rpc_client: &Arc<BuilderRpcClient>) -> Result<DerivedFile> {
+fn build(
+    cli: &Cli,
+    build_dir: &Path,
+    rpc_client: &Arc<BuilderRpcClient>,
+) -> Result<Vec<DerivedFile>> {
     let config = BuildConfig {
         build_dir: build_dir.to_path_buf(),
         store_dir: cli.store_dir.clone(),
@@ -167,7 +186,8 @@ fn subtool(
         "drv" => {
             let cli = Cli::parse();
             let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
-            let derived_file = build(&cli, build_dir, &rpc_client)?;
+            let derived_files = build(&cli, build_dir, &rpc_client)?;
+            let derived_file = single_file(&cli.targets, &derived_files)?;
             let drv_path = derived_file.derived_path.root_path();
             let bytes = rpc_client.clone_drv(drv_path).ok_or_else(|| {
                 anyhow!(

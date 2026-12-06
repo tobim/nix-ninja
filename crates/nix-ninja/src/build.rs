@@ -7,7 +7,7 @@ use n2::graph::{Build, BuildId, FileId, Graph};
 use n2::{canon, load, scanner};
 use nix_builder_rpc_client::BuilderRpcClient;
 use nix_ninja_task::derived_file::DerivedFile;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +22,12 @@ pub fn build(
     targets: Vec<String>,
     config: BuildConfig,
     rpc_client: &Arc<BuilderRpcClient>,
-) -> Result<DerivedFile> {
+) -> Result<Vec<DerivedFile>> {
+    if targets.is_empty() {
+        // TODO: Build the default targets like ninja does.
+        bail!("no targets given");
+    }
+
     let mut loader = load_file(build_filename)?;
 
     let tools = task::Tools::new(&config.store_dir)?;
@@ -41,26 +46,33 @@ pub fn build(
 
     let mut scheduler = Scheduler::new(&mut loader.graph, &mut runner);
 
-    // TODO: Support multiple targets, probably treat it like a dynamically
-    // generated phony target.
-    let Some(name) = targets.first() else {
-        return Err(anyhow!("unimplemented"));
-    };
-    let fid = scheduler
-        .lookup(name)
-        .ok_or_else(|| anyhow!("unknown path requested: {}", name))?;
-    let _ = scheduler.want_file(fid);
+    let mut target_fids = Vec::new();
+    for name in &targets {
+        let fid = scheduler
+            .lookup(name)
+            .ok_or_else(|| anyhow!("unknown path requested: {}", name))?;
+        scheduler.want_file(fid)?;
+        target_fids.push((name, fid));
+    }
     scheduler.run()?;
 
-    // println!("Successfully generated all derivations");
-
-    let derived_file = runner.derived_files.get(&fid).ok_or(anyhow!(
-        "Missing derived file {:?} for target {}",
-        fid,
-        name
-    ))?;
-
-    Ok(derived_file.clone())
+    // Targets may overlap, for example a phony target and one of its inputs.
+    let mut outputs: HashMap<PathBuf, DerivedFile> = HashMap::new();
+    for (name, fid) in target_fids {
+        let resolved = if let Some(resolved) = runner.phony_files.get(&fid) {
+            resolved.clone()
+        } else if let Some(derived_file) = runner.derived_files.get(&fid) {
+            vec![derived_file.clone()]
+        } else {
+            bail!("target {name} is not produced by any build");
+        };
+        for derived_file in resolved {
+            outputs.insert(derived_file.build_path.clone(), derived_file);
+        }
+    }
+    let mut outputs: Vec<DerivedFile> = outputs.into_values().collect();
+    outputs.sort();
+    Ok(outputs)
 }
 
 fn load_file(build_filename: &str) -> Result<load::Loader> {

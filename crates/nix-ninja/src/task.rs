@@ -100,6 +100,8 @@ pub struct RunnerConfig {
 /// Runner is an async runtime that spawns threads for each task.
 pub struct Runner {
     pub derived_files: HashMap<FileId, DerivedFile>,
+    /// Outputs of phony builds, each resolved to the files it stands for.
+    pub phony_files: HashMap<FileId, Vec<DerivedFile>>,
     build_dir_inputs: HashMap<FileId, DerivedFile>,
 
     tx: mpsc::Sender<BuildResult>,
@@ -155,6 +157,7 @@ impl Runner {
         let (tx, rx) = mpsc::channel();
         Ok(Runner {
             derived_files: HashMap::new(),
+            phony_files: HashMap::new(),
             build_dir_inputs: HashMap::new(),
             tx,
             rx,
@@ -200,6 +203,19 @@ impl Runner {
         build: &Build,
     ) -> Result<()> {
         let tx = self.tx.clone();
+
+        // Phony builds have no command, so they get no derivation. Their
+        // outputs stand for the union of their inputs.
+        if build.cmdline.is_none() {
+            self.resolve_phony(files, build)?;
+            let _ = tx.send(BuildResult {
+                bid,
+                derived_path: None,
+                derived_files: Vec::new(),
+                err: None,
+            });
+            return Ok(());
+        }
 
         let tools = self.tools.clone();
         let task = self.new_task(files, build)?;
@@ -299,9 +315,67 @@ impl Runner {
         fid
     }
 
-    fn new_task(&mut self, files: &mut graph::GraphFiles, build: &Build) -> Result<Task> {
-        let store_dir = self.config.store_dir.to_string();
+    /// Resolves an input of a build to the files that must be present in the
+    /// task's build directory.
+    ///
+    /// A phony output resolves to the files it stands for, which may be none.
+    /// A source file is uploaded to the store on first use.
+    fn resolve_input(
+        &mut self,
+        files: &mut graph::GraphFiles,
+        fid: FileId,
+    ) -> Result<Vec<DerivedFile>> {
+        if let Some(resolved) = self.phony_files.get(&fid) {
+            return Ok(resolved.clone());
+        }
+        if let Some(derived_file) = self.derived_files.get(&fid) {
+            return Ok(vec![derived_file.clone()]);
+        }
 
+        let file = &files.by_id[fid];
+        if file.name.starts_with(&self.config.store_dir.to_string()) {
+            // TODO: Perhaps need to add this as inputSrc? But will also have
+            // to change DerivedFile to have source Option<PathBuf>, because
+            // we don't want it to be added to $NIX_NINJA_INPUTS.
+            return Ok(Vec::new());
+        }
+
+        let input = new_opaque_file(
+            &self.rpc_client,
+            &self.config.build_dir,
+            file.name.clone().into(),
+        )?;
+        self.add_derived_file(files, input.clone());
+        Ok(vec![input])
+    }
+
+    /// Records what the outputs of a phony build stand for.
+    ///
+    /// Like ninja, a phony build without inputs whose output exists on disk
+    /// refers to that file, so it is left for `resolve_input` to upload.
+    fn resolve_phony(&mut self, files: &mut graph::GraphFiles, build: &Build) -> Result<()> {
+        let mut resolved: HashMap<PathBuf, DerivedFile> = HashMap::new();
+        for fid in build.ordering_ins() {
+            for input in self.resolve_input(files, *fid)? {
+                resolved.insert(input.build_path.clone(), input);
+            }
+        }
+        let mut resolved: Vec<DerivedFile> = resolved.into_values().collect();
+        resolved.sort();
+
+        for fid in build.outs() {
+            if resolved.is_empty() {
+                let path = self.config.build_dir.join(&files.by_id[*fid].name);
+                if path.exists() {
+                    continue;
+                }
+            }
+            self.phony_files.insert(*fid, resolved.clone());
+        }
+        Ok(())
+    }
+
+    fn new_task(&mut self, files: &mut graph::GraphFiles, build: &Build) -> Result<Task> {
         // Provide the task access to all the original files for explicit
         // inputs and implicit/explicit outputs.
         let mut build_files: HashMap<FileId, File> = HashMap::new();
@@ -313,33 +387,9 @@ impl Runner {
         // they must all be linked into the derivation's source directory.
         let mut input_set: HashMap<PathBuf, DerivedFile> = HashMap::new();
         for fid in build.ordering_ins() {
-            // TODO: what about phony inputs?
-            let input = match self.derived_files.get(fid) {
-                Some(df) => df.to_owned(),
-                None => {
-                    let file = &files.by_id[*fid];
-                    if file.name.starts_with(&store_dir) {
-                        // TODO: Perhaps need to add this as inputSrc? But
-                        // will also have to change DerivedFile to have source
-                        // Option<PathBuf>, because we don't want it to be
-                        // added to $NIX_NINJA_INPUTS.
-                        // DerivedFile {
-                        //     path: SingleDerivedPath::Opaque(StorePath::new(file.name)),
-                        //     source: &file.name,
-                        // }
-                        continue;
-                    }
-
-                    let input = new_opaque_file(
-                        &self.rpc_client,
-                        &self.config.build_dir,
-                        file.name.clone().into(),
-                    )?;
-                    self.add_derived_file(files, input.clone().to_owned());
-                    input.to_owned()
-                }
-            };
-            input_set.insert(input.build_path.clone(), input.clone());
+            for input in self.resolve_input(files, *fid)? {
+                input_set.insert(input.build_path.clone(), input);
+            }
         }
 
         let mut outputs: Vec<PathBuf> = Vec::new();

@@ -16,11 +16,11 @@
     by meson that just don't use $in and $out in practice.
   - Only fool proof way is to source symlink in, and copy outputs into
     content-addressed output placeholders after
-- [ ] Phony target support
-  - DerivedFile has name: Option<String> again
-  - Move symlinking logic to method under DerivedFile
-  - If symlink source is directory, walk dir and symlink to dest as prefix
-  - Virtual targets e.g. if user inputs list of targets
+- [x] Phony target support
+  - A phony output resolves to the union of the files its inputs resolve to.
+  - Multiple targets work locally. Inside a derivation they must still
+    resolve to a single file.
+- [ ] Aggregate multiple targets into one output inside a derivation
 - [ ] Depfile support
   - If depfile defined, add that as an additional output
   - Create virtual target of all depfiles to install locally into builddir
