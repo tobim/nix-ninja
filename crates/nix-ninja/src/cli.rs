@@ -114,6 +114,18 @@ fn submit_outer_output(
     derived_file: &DerivedFile,
     rpc_client: &Arc<BuilderRpcClient>,
 ) -> Result<()> {
+    // When the last step needed dependency discovery, the derivation that
+    // builds the target is itself an output of the discovery derivation, so
+    // there is no fixed derivation to submit.
+    if let SingleDerivedPath::Built { drv_path, .. } = &derived_file.derived_path {
+        if !matches!(**drv_path, SingleDerivedPath::Opaque(_)) {
+            return Err(anyhow!(
+                "{} is built by a derivation that only exists after dependency \
+                 discovery, so it can't be the output of the outer derivation",
+                derived_file.build_path.display()
+            ));
+        }
+    }
     let final_drv = derived_file.derived_path.root_path();
     let final_drv_path = final_drv.to_absolute_path(store_dir);
 

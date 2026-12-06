@@ -21,6 +21,20 @@
   - Multiple targets work locally. Inside a derivation they must still
     resolve to a single file.
 - [ ] Aggregate multiple targets into one output inside a derivation
+  - Until then, `passthru.target` of mkMesonPackage and mkCMakePackage names
+    the output after the target, so the target can't be a phony alias such as
+    CMake's `hello` for `bin/hello`.
+  - The target's own build step can't need dependency discovery either,
+    because its derivation then only exists once discovery ran.
+- [ ] CMake support beyond mkCMakePackage's example
+  - Configure-time files that embed absolute paths, such as `cmake -P`
+    scripts, still refer to the configure directory.
+  - `-isystem` include directories aren't scanned for dependencies.
+  - Precompiled headers come in through `-include` of a file in
+    `CMakeFiles/`, which isn't a build-directory input.
+  - C++20 module scanning needs dyndep support; mkCMakePackage disables it.
+  - Installing, e.g. `cmake --install`, to collect binaries, libraries and
+    data into one output.
 - [ ] Depfile support
   - If depfile defined, add that as an additional output
   - Create virtual target of all depfiles to install locally into builddir

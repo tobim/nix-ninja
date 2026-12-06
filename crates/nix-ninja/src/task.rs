@@ -10,7 +10,7 @@ use harmonia_store_derivation::placeholder::Placeholder;
 use harmonia_store_path::{StoreDir, StorePath};
 use n2::{
     canon,
-    graph::{self, Build, BuildDependencies, BuildId, File, FileId},
+    graph::{self, Build, BuildDependencies, BuildId, FileId},
 };
 use nix_builder_rpc_client::BuilderRpcClient;
 use nix_ninja_task::derived_file::DerivedFile;
@@ -68,8 +68,11 @@ struct Task {
     desc: Option<String>,
     deps: Option<String>,
 
-    files: HashMap<FileId, File>,
     inputs: Vec<DerivedFile>,
+    /// The build path of each output file. Aliases of the same file share
+    /// a build path.
+    output_paths: Vec<(FileId, PathBuf)>,
+    /// The distinct build paths of the outputs.
     outputs: Vec<PathBuf>,
 }
 
@@ -85,7 +88,7 @@ impl Deref for Task {
 pub struct BuildResult {
     pub bid: BuildId,
     pub derived_path: Option<SingleDerivedPath>,
-    pub derived_files: Vec<DerivedFile>,
+    pub derived_files: Vec<(FileId, DerivedFile)>,
     pub err: Option<Error>,
 }
 
@@ -176,11 +179,7 @@ impl Runner {
     pub fn read_build_dir(&mut self, files: &mut graph::GraphFiles) -> Result<()> {
         for entry in WalkDir::new(&self.config.build_dir)
             .into_iter()
-            .filter_entry(|e| {
-                // Skip directories that start with "meson-" as they contain
-                // non-deterministic internal data from meson
-                !e.file_name().to_string_lossy().starts_with("meson-")
-            })
+            .filter_entry(|e| !is_configure_internal(e.file_name()))
         {
             let entry = entry?;
             if !entry.file_type().is_file() {
@@ -240,14 +239,15 @@ impl Runner {
 
             // Create DerivedFiles for all outputs if successful
             let derived_files = if let Some(ref final_derived_path) = derived_path {
-                let mut drv_outputs: Vec<DerivedFile> = Vec::new();
-                for fid in task.outs() {
-                    let file = &task.files[fid];
-                    let built_file =
-                        new_built_file(final_derived_path.clone(), file.name.clone().into());
-                    drv_outputs.push(built_file);
-                }
-                drv_outputs
+                task.output_paths
+                    .iter()
+                    .map(|(fid, path)| {
+                        (
+                            *fid,
+                            new_built_file(final_derived_path.clone(), path.clone()),
+                        )
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -292,8 +292,11 @@ impl Runner {
             ));
         }
 
-        for derived_file in result.derived_files {
+        for (fid, derived_file) in result.derived_files {
             self.add_derived_file(files, derived_file.clone());
+            // An alias, such as CMake's absolute path for an output, refers
+            // to the same file.
+            self.derived_files.entry(fid).or_insert(derived_file);
         }
 
         Ok(result.bid)
@@ -340,12 +343,25 @@ impl Runner {
             return Ok(Vec::new());
         }
 
+        // Ninja accepts a directory as an input and only compares its mtime.
+        // A task can't use a directory that no build produces, so skip it
+        // instead of copying the whole tree into the store.
+        if Path::new(&file.name).is_dir() {
+            return Ok(Vec::new());
+        }
+
         let input = new_opaque_file(
             &self.rpc_client,
             &self.config.build_dir,
             file.name.clone().into(),
         )?;
         self.add_derived_file(files, input.clone());
+        // CMake names sources by absolute path, which differs from the
+        // relative build path the file was added under. Remember it under
+        // the name the graph uses too, so it is uploaded only once.
+        self.derived_files
+            .entry(fid)
+            .or_insert_with(|| input.clone());
         Ok(vec![input])
     }
 
@@ -376,13 +392,6 @@ impl Runner {
     }
 
     fn new_task(&mut self, files: &mut graph::GraphFiles, build: &Build) -> Result<Task> {
-        // Provide the task access to all the original files for explicit
-        // inputs and implicit/explicit outputs.
-        let mut build_files: HashMap<FileId, File> = HashMap::new();
-        for fid in build.ordering_ins().iter().chain(build.outs()) {
-            build_files.insert(*fid, files.by_id[*fid].clone());
-        }
-
         // Iterate over all explict, implicit and order-only dependencies as
         // they must all be linked into the derivation's source directory.
         let mut input_set: HashMap<PathBuf, DerivedFile> = HashMap::new();
@@ -392,28 +401,33 @@ impl Runner {
             }
         }
 
+        // CMake also declares outputs by their absolute path, for example
+        // `build gen.h | /abs/build/gen.h`. Tasks run in another directory, so
+        // map outputs inside the build directory to their relative path.
+        let mut output_paths: Vec<(FileId, PathBuf)> = Vec::new();
         let mut outputs: Vec<PathBuf> = Vec::new();
         for fid in build.outs() {
-            let file = &files.by_id[*fid];
-            outputs.push(PathBuf::from(&file.name));
+            let name = PathBuf::from(&files.by_id[*fid].name);
+            let path = match name.strip_prefix(&self.config.build_dir) {
+                Ok(relative) if name.is_absolute() => relative.to_path_buf(),
+                _ => name,
+            };
+            if !outputs.contains(&path) {
+                outputs.push(path.clone());
+            }
+            output_paths.push((*fid, path));
         }
 
         // Meson resolves `files(...)` in custom_target commands to absolute
-        // paths at configure time. Those paths do not exist inside the task
-        // sandbox, where inputs are symlinked at their build-dir-relative
-        // locations, so rewrite in-tree absolute paths to relative ones
-        // (mirroring `relative_from` in `new_opaque_file`).
-        let cmdline = build.cmdline.as_ref().map(|cmdline| {
-            let mut cmdline = cmdline.clone();
-            let build_dir = &self.config.build_dir;
-            if let Some(dir) = build_dir.to_str() {
-                cmdline = cmdline.replace(&format!("{dir}/"), "");
-            }
-            if let Some(dir) = build_dir.parent().and_then(|p| p.to_str()) {
-                cmdline = cmdline.replace(&format!("{dir}/"), "../");
-            }
-            cmdline
-        });
+        // paths at configure time, and CMake uses absolute paths throughout.
+        // Those paths do not exist inside the task sandbox, where inputs are
+        // symlinked at their build-dir-relative locations, so rewrite in-tree
+        // absolute paths to relative ones (mirroring `relative_from` in
+        // `new_opaque_file`).
+        let cmdline = build
+            .cmdline
+            .as_ref()
+            .map(|cmdline| relativize_cmdline(cmdline, &self.config.build_dir));
 
         // TODO: Can we avoid this? Technically the build rule isn't complete.
         //
@@ -474,8 +488,8 @@ impl Runner {
             cmdline,
             desc: build.desc.clone(),
             deps: build.deps.clone(),
-            files: build_files,
             inputs,
+            output_paths,
             outputs,
         })
     }
@@ -653,8 +667,14 @@ fn build_task_derivation(
         // A command resolving outside the store (e.g. a `../gen.sh` script
         // from the source tree) is a task input handled by
         // `new_opaque_file` — it reaches the sandbox as an input symlink,
-        // so only store binaries become inputs and PATH entries here.
-        if let Some(cmdline_path) = which_store_path_opt(&task.store_dir, cmdline_binary)? {
+        // so only store binaries become inputs and PATH entries here. A
+        // shell builtin, such as the `cd <dir> &&` and `: &&` that CMake
+        // puts in front of commands, resolves to nothing at all.
+        let cmdline_path = match which(cmdline_binary) {
+            Ok(_) => which_store_path_opt(&task.store_dir, cmdline_binary)?,
+            Err(_) => None,
+        };
+        if let Some(cmdline_path) = cmdline_path {
             drv.inputs
                 .insert(SingleDerivedPath::Opaque(cmdline_path.clone()));
             path.push(format!("{}/bin", task.store_dir.display(&cmdline_path)));
@@ -953,6 +973,89 @@ fn new_built_file(derived_path: SingleDerivedPath, build_path: PathBuf) -> Deriv
     }
 }
 
+/// Whether a build directory entry belongs to the configure step itself rather
+/// than being something it generated for the build.
+///
+/// These entries are either non-deterministic, such as logs and caches, or
+/// describe the build graph that nix-ninja already read. Inputs inside them
+/// that a build names explicitly are still uploaded on demand.
+fn is_configure_internal(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.starts_with("meson-")
+        || matches!(
+            name.as_ref(),
+            "build.ninja"
+                | ".ninja_deps"
+                | ".ninja_log"
+                | "compile_commands.json"
+                | ".cmake"
+                | "CMakeFiles"
+                | "CMakeCache.txt"
+                | "cmake_install.cmake"
+                | "CTestTestfile.cmake"
+                | "CPackConfig.cmake"
+                | "CPackSourceConfig.cmake"
+        )
+}
+
+/// Rewrites absolute paths into the build directory and its parent, the source
+/// directory, to paths relative to the build directory.
+///
+/// A path counts only when it ends at a component boundary, so a sibling such
+/// as `/src/build-extra` is left alone.
+fn relativize_cmdline(cmdline: &str, build_dir: &Path) -> String {
+    let mut cmdline = cmdline.to_string();
+    if let Some(dir) = build_dir.to_str() {
+        cmdline = replace_dir(&cmdline, dir, ".", "");
+    }
+    if let Some(dir) = build_dir.parent().and_then(|p| p.to_str()) {
+        cmdline = replace_dir(&cmdline, dir, "..", "../");
+    }
+    cmdline
+}
+
+/// Replaces `dir` with `whole` where it is a complete path, and `dir/` with
+/// `prefix` where more components follow.
+///
+/// An occurrence inside a longer path, such as a store path that happens to
+/// contain `dir`, is left alone. Option prefixes like `-I` or `--x=` may
+/// precede it.
+fn replace_dir(s: &str, dir: &str, whole: &str, prefix: &str) -> String {
+    fn is_path_char(c: char) -> bool {
+        c.is_alphanumeric() || "._-+@~".contains(c)
+    }
+    fn is_word_delimiter(c: char) -> bool {
+        c.is_whitespace() || "'\"=,:;()&|<>".contains(c)
+    }
+
+    let mut out = String::with_capacity(s.len());
+    let mut pos = 0;
+    while let Some(found) = s[pos..].find(dir) {
+        let start = pos + found;
+        let end = start + dir.len();
+        out.push_str(&s[pos..start]);
+        pos = end;
+
+        let word_start = s[..start]
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| is_word_delimiter(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let mut after = s[end..].chars();
+        match after.next() {
+            _ if s[word_start..start].contains('/') => out.push_str(dir),
+            Some(c) if is_path_char(c) => out.push_str(dir),
+            Some('/') if after.next().is_some_and(is_path_char) => {
+                out.push_str(prefix);
+                pos += 1;
+            }
+            _ => out.push_str(whole),
+        }
+    }
+    out.push_str(&s[pos..]);
+    out
+}
+
 // Derivation outputs cannot have `/` in them as its suffixed to the derivation
 // store path.
 fn normalize_output(output: &str) -> String {
@@ -1018,4 +1121,37 @@ fn generate_frandom_seed(cmdline: &str) -> String {
     hasher.update(cmdline.as_bytes());
     let result = hasher.finalize();
     format!("{result:x}")[..16].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relativize_cmdline_rewrites_in_tree_paths() {
+        let build_dir = Path::new("/build/src/build");
+        let cases = [
+            (
+                "cd /build/src/build && cmake -P /build/src/gen.cmake",
+                "cd . && cmake -P ../gen.cmake",
+            ),
+            (
+                "g++ -I/build/src -I/build/src/build -o x.o -c /build/src/x.cpp",
+                "g++ -I.. -I. -o x.o -c ../x.cpp",
+            ),
+            ("cat /build/src/build/sub/a.txt", "cat sub/a.txt"),
+            ("gen --out=/build/src/build/a.h", "gen --out=a.h"),
+            (
+                "ls /build/src-other /build/src/build2",
+                "ls /build/src-other ../build2",
+            ),
+            (
+                "ls /nix/store/abc-foo/build/src",
+                "ls /nix/store/abc-foo/build/src",
+            ),
+        ];
+        for (cmdline, expected) in cases {
+            assert_eq!(relativize_cmdline(cmdline, build_dir), expected);
+        }
+    }
 }
