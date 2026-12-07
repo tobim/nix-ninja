@@ -68,6 +68,7 @@ pub fn build(
         scheduler.want_file(fid)?;
         target_fids.push((name, fid));
     }
+    stats::time("upload sources", || scheduler.upload_sources());
     stats::time("schedule all steps (wall clock)", || scheduler.run())?;
 
     // Targets may overlap, for example a phony target and one of its inputs.
@@ -279,6 +280,22 @@ impl<'a> Scheduler<'a> {
         let mut stack = Vec::new();
         self.build_states.want_file(self.graph, &mut stack, fid)?;
         Ok(())
+    }
+
+    /// Uploads the inputs of the wanted builds that no build produces.
+    fn upload_sources(&mut self) {
+        let mut sources = Vec::new();
+        for bid in self.graph.builds.all_ids() {
+            if self.build_states.get(bid) == BuildState::Unneeded {
+                continue;
+            }
+            for &fid in self.graph.builds[bid].ordering_ins() {
+                if self.graph.files.by_id[fid].input.is_none() {
+                    sources.push(fid);
+                }
+            }
+        }
+        self.runner.upload_sources(&mut self.graph.files, sources);
     }
 
     // Check whether a given build is ready, after one of its inputs was

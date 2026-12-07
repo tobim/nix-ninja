@@ -24,6 +24,7 @@ use std::{
     env, fs,
     ops::Deref,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
     sync::{mpsc, Arc, LazyLock, Mutex},
 };
 use walkdir::WalkDir;
@@ -370,6 +371,48 @@ impl Runner {
             .entry(fid)
             .or_insert_with(|| input.clone());
         Ok(vec![input])
+    }
+
+    /// Uploads files that no build produces, such as sources, in parallel.
+    ///
+    /// Steps are prepared one at a time, so uploading their inputs while
+    /// preparing them would upload one file at a time. Afterwards,
+    /// `resolve_input` finds these files already uploaded. Files that fail to
+    /// upload here fail again when a step needs them, with that step's
+    /// context.
+    pub fn upload_sources(&mut self, files: &mut graph::GraphFiles, fids: Vec<FileId>) {
+        let store_dir = self.config.store_dir.to_string();
+        let mut seen = HashSet::new();
+        let jobs: Vec<(FileId, String)> = fids
+            .into_iter()
+            .filter(|fid| seen.insert(*fid) && !self.derived_files.contains_key(fid))
+            .map(|fid| (fid, files.by_id[fid].name.clone()))
+            .filter(|(_, name)| !name.starts_with(&store_dir) && !Path::new(name).is_dir())
+            .collect();
+
+        let next = AtomicUsize::new(0);
+        let uploaded = Mutex::new(Vec::new());
+        // As many as the connection pool to the daemon allows at once.
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get() + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while let Some((fid, name)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let path = PathBuf::from(name);
+                        if let Ok(file) =
+                            new_opaque_file(&self.rpc_client, &self.config.build_dir, path)
+                        {
+                            uploaded.lock().unwrap().push((*fid, file));
+                        }
+                    }
+                });
+            }
+        });
+
+        for (fid, file) in uploaded.into_inner().unwrap() {
+            self.add_derived_file(files, file.clone());
+            self.derived_files.entry(fid).or_insert(file);
+        }
     }
 
     /// Records what the outputs of a phony build stand for.
