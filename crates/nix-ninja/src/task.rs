@@ -84,6 +84,8 @@ struct Task {
     /// The build paths of the files the step names explicitly, such as the
     /// source a compile step compiles.
     explicit_inputs: HashSet<PathBuf>,
+    /// Store paths the task already has through `input_srcs`.
+    environment_paths: Arc<HashSet<StorePath>>,
 }
 
 impl Deref for Task {
@@ -128,7 +130,10 @@ pub struct Runner {
     rpc_client: Arc<BuilderRpcClient>,
     config: RunnerConfig,
     wrapper_vars: HashMap<String, String>,
-    wrapper_store_paths: Vec<StorePath>,
+    /// The store paths in the compiler wrapper's environment.
+    wrapper_store_paths: Arc<HashSet<StorePath>>,
+    /// A store path that refers to all of `wrapper_store_paths`.
+    environment: StorePath,
     store_regex: Regex,
 }
 
@@ -161,11 +166,27 @@ impl Runner {
         }
 
         // Extract store paths from wrapper variables once
-        let mut wrapper_store_paths = Vec::new();
+        let mut wrapper_store_paths = HashSet::new();
         for value in wrapper_vars.values() {
             let found_store_paths = extract_store_paths(&config.store_dir, &store_regex, value)?;
             wrapper_store_paths.extend(found_store_paths);
         }
+
+        // Every task needs the packages in the compiler wrapper's
+        // environment, often more than a hundred. Tasks refer to them through
+        // one store path that refers to all of them, because the daemon's
+        // cost of writing a derivation grows with its references. The task's
+        // sandbox still contains their closure.
+        let mut listing: Vec<String> = wrapper_store_paths
+            .iter()
+            .map(|p| config.store_dir.display(p).to_string())
+            .collect();
+        listing.sort();
+        let environment = rpc_client.add_to_store_text_with_references(
+            "nix-ninja-environment",
+            listing.join("\n").as_bytes(),
+            &wrapper_store_paths.iter().cloned().collect(),
+        )?;
 
         let (tx, rx) = mpsc::channel();
         Ok(Runner {
@@ -183,7 +204,8 @@ impl Runner {
             rpc_client,
             config,
             wrapper_vars,
-            wrapper_store_paths,
+            wrapper_store_paths: Arc::new(wrapper_store_paths),
+            environment,
             store_regex,
         })
     }
@@ -192,18 +214,44 @@ impl Runner {
     // not listed as implicit inputs in the build.ninja file. So we must read
     // the build directory and consider them implict inputs for all tasks.
     pub fn read_build_dir(&mut self, files: &mut graph::GraphFiles) -> Result<()> {
+        let mut relative_paths = Vec::new();
         for entry in WalkDir::new(&self.config.build_dir)
             .into_iter()
             .filter_entry(|e| !is_configure_internal(e.file_name()))
         {
             let entry = entry?;
-            if !entry.file_type().is_file() {
-                continue;
+            if entry.file_type().is_file() {
+                let relative = entry.path().strip_prefix(&self.config.build_dir)?;
+                relative_paths.push(relative.to_path_buf());
             }
+        }
+        if relative_paths.is_empty() {
+            return Ok(());
+        }
 
-            let path = entry.into_path();
-            let derived_file =
-                new_opaque_file(&self.rpc_client, &self.config.build_dir, path.clone())?;
+        // Every task gets all of these files, so upload them as one
+        // directory: a task then refers to one store path instead of one per
+        // file, which makes writing its derivation cheaper.
+        let staging = env::temp_dir().join(format!("nix-ninja-build-dir-{}", std::process::id()));
+        for relative in &relative_paths {
+            let dest = staging.join(relative);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(self.config.build_dir.join(relative), &dest)?;
+        }
+        let uploaded = stats::time("upload a file", || {
+            self.rpc_client.add_to_store_nar("build-dir", &staging)
+        });
+        fs::remove_dir_all(&staging)?;
+        let store_path = uploaded?;
+
+        for relative in relative_paths {
+            let derived_file = DerivedFile {
+                derived_path: SingleDerivedPath::Opaque(store_path.clone()),
+                build_path: relative.clone(),
+                rel_path: Some(relative),
+            };
             let fid = self.add_derived_file(files, derived_file.clone());
             self.build_dir_inputs.insert(fid, derived_file);
         }
@@ -541,11 +589,15 @@ impl Runner {
         inputs.sort();
 
         // Extract store paths from cmdline and add pre-extracted wrapper store paths
-        let mut input_srcs = self.wrapper_store_paths.clone();
+        let mut input_srcs = vec![self.environment.clone()];
         if let Some(cmdline) = &cmdline {
             let found_store_paths =
                 extract_store_paths(&self.config.store_dir, &self.store_regex, cmdline)?;
-            input_srcs.extend(found_store_paths);
+            input_srcs.extend(
+                found_store_paths
+                    .into_iter()
+                    .filter(|p| !self.wrapper_store_paths.contains(p)),
+            );
         }
 
         Ok(Task {
@@ -563,6 +615,7 @@ impl Runner {
             output_paths,
             outputs,
             explicit_inputs,
+            environment_paths: self.wrapper_store_paths.clone(),
         })
     }
 }
@@ -664,18 +717,25 @@ fn build_task_derivation(
                 None,
             )?;
 
-            // Add discovered store paths as input sources only
+            // Add discovered store paths as input sources only, unless the
+            // environment already provides them.
             for store_path in discovered_store_paths {
+                if task.environment_paths.contains(&store_path) {
+                    continue;
+                }
                 drv.inputs
                     .insert(SingleDerivedPath::Opaque(store_path.clone()));
             }
 
             // Add discovered deps to NIX_NINJA_INPUTS and derivation
+            let mut build_paths: HashSet<PathBuf> =
+                task.inputs.iter().map(|i| i.build_path.clone()).collect();
             for derived_file in discovered_deps {
                 let encoded = derived_file.to_encoded(&task.store_dir);
 
-                // Skip if already in input_set
-                if input_set.contains(&encoded) {
+                // Skip files the task already has, possibly from another
+                // store path, such as the bundled build directory.
+                if !build_paths.insert(derived_file.build_path.clone()) {
                     continue;
                 }
 

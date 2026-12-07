@@ -169,6 +169,34 @@ impl BuilderRpcClient {
         Ok(info.path)
     }
 
+    /// Adds a text file that refers to the given store paths.
+    ///
+    /// Unlike [`Self::add_to_store_text`], the references are explicit, so
+    /// this works the same inside and outside a derivation.
+    pub fn add_to_store_text_with_references(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        refs: &StorePathSet,
+    ) -> Result<StorePath> {
+        let info = self.runtime.block_on(async {
+            let mut guard = self.pool.acquire().await?;
+            let source = BufReader::new(Cursor::new(bytes));
+            guard
+                .execute(|client| {
+                    client.add_ca_to_store(
+                        name,
+                        ContentAddressMethodAlgorithm::Text,
+                        refs,
+                        false,
+                        source,
+                    )
+                })
+                .await
+        })?;
+        Ok(info.path)
+    }
+
     /// NAR a filesystem path then upload it as a recursive-CA (NAR-hashed)
     /// store object.
     pub fn add_to_store_nar(&self, name: &str, path: &Path) -> Result<StorePath> {
