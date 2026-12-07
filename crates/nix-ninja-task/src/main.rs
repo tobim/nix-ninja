@@ -35,13 +35,15 @@ pub struct Cli {
     #[arg(long)]
     pub materialize: Option<PathBuf>,
 
-    // Encoded derived files to prepare the source directory.
-    #[arg(long, env = "NIX_NINJA_INPUTS", default_value = "")]
-    pub inputs: String,
+    // Encoded derived files to prepare the source directory. Defaults to the
+    // derivation's NIX_NINJA_INPUTS.
+    #[arg(long)]
+    pub inputs: Option<String>,
 
-    // Encoded derived files that build outputs should be copied to.
-    #[arg(long, env = "NIX_NINJA_OUTPUTS", default_value = "")]
-    pub outputs: String,
+    // Encoded derived files that build outputs should be copied to. Defaults
+    // to the derivation's NIX_NINJA_OUTPUTS.
+    #[arg(long)]
+    pub outputs: Option<String>,
 
     // Command to run.
     pub cmdline: String,
@@ -66,15 +68,24 @@ fn main() -> Result<()> {
     fs::create_dir_all(&cli.build_dir)?;
     std::env::set_current_dir(&cli.build_dir)?;
 
+    let encoded_inputs = match &cli.inputs {
+        Some(inputs) => inputs.clone(),
+        None => nix_ninja_task::read_passed_list("NIX_NINJA_INPUTS")?,
+    };
+    let encoded_outputs = match &cli.outputs {
+        Some(outputs) => outputs.clone(),
+        None => nix_ninja_task::read_passed_list("NIX_NINJA_OUTPUTS")?,
+    };
+
     let mut inputs = Vec::new();
-    for encoded in cli.inputs.split_whitespace() {
+    for encoded in encoded_inputs.split_whitespace() {
         // println!("Processing input {}", encoded);
         let input = DerivedFile::from_encoded(&cli.store_dir, encoded)?;
         inputs.push(input);
     }
 
     let mut outputs = Vec::new();
-    for encoded in cli.outputs.split_whitespace() {
+    for encoded in encoded_outputs.split_whitespace() {
         // println!("Processing output {}", encoded);
         let output = DerivedFile::from_encoded(&cli.store_dir, encoded)?;
         outputs.push(output);

@@ -15,7 +15,7 @@ use n2::{
 };
 use nix_builder_rpc_client::BuilderRpcClient;
 use nix_ninja_task::derived_file::DerivedFile;
-use nix_ninja_task::TASK_BUILD_DIR;
+use nix_ninja_task::{PASS_LISTS_AS_FILES, TASK_BUILD_DIR};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -784,6 +784,10 @@ fn build_task_derivation(
         b"NIX_NINJA_OUTPUTS"[..].into(),
         outputs.join(" ").into_bytes().into(),
     );
+    drv.env.insert(
+        b"passAsFile"[..].into(),
+        PASS_LISTS_AS_FILES.as_bytes().into(),
+    );
 
     {
         // Prepare $PATH to have coreutils.
@@ -865,6 +869,10 @@ fn build_dynamic_task_derivation(
     drv.env.insert(
         b"NIX_NINJA_INPUTS"[..].into(),
         inputs.join(" ").into_bytes().into(),
+    );
+    drv.env.insert(
+        b"passAsFile"[..].into(),
+        PASS_LISTS_AS_FILES.as_bytes().into(),
     );
 
     drv.outputs.insert(

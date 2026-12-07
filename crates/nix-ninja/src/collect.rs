@@ -126,6 +126,10 @@ pub fn collect_derivation(
         inputs.join(" ").into_bytes().into(),
     );
     drv.env.insert(
+        b"passAsFile"[..].into(),
+        nix_ninja_task::PASS_LISTS_AS_FILES.as_bytes().into(),
+    );
+    drv.env.insert(
         b"PATH"[..].into(),
         format!("{}/bin", store_dir.display(&tools.coreutils))
             .into_bytes()

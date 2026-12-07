@@ -80,8 +80,7 @@ fn prepare_build_environment(store_dir: &StoreDir) -> Result<(PathBuf, HashMap<P
     // Get NIX_NINJA_INPUTS from process environment, these are the built
     // inputs to a derivation that may have discovered inputs and should be
     // scanned.
-    let inputs = env::var("NIX_NINJA_INPUTS")
-        .map_err(|_| anyhow!("NIX_NINJA_INPUTS not found in process environment"))?;
+    let inputs = nix_ninja_task::read_passed_list("NIX_NINJA_INPUTS")?;
 
     // Get built inputs for dynamic dependency discovery
     let derived_files: Vec<DerivedFile> = inputs
