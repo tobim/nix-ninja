@@ -81,13 +81,10 @@ where
     I: Iterator<Item = Result<PathBuf, E>>,
     E: Debug,
 {
-    let includes = Arc::new(Vec::from(includes));
-    let virtual_paths = Arc::new(virtual_paths.cloned());
-    let mut handles = Vec::new();
-
+    let mut results = Vec::new();
     for entry in paths {
         let path = match entry {
-            Ok(value) => canonicalize_cached(value.clone(), virtual_paths.as_ref().as_ref())
+            Ok(value) => canonicalize_cached(value.clone(), virtual_paths)
                 .map_err(|e| anyhow!("{:?}", e))?
                 .ok_or(anyhow!(
                     "Required file not found {}",
@@ -95,76 +92,75 @@ where
                 ))?,
             Err(e) => return Err(anyhow!("{:?}", e)),
         };
-        let includes = includes.clone();
-        let virtual_paths = virtual_paths.clone();
-
-        handles.push(std::thread::spawn(move || {
-            let includes = match extract_includes(&path, &includes, virtual_paths.as_ref().as_ref())
-            {
-                Ok(value) => value,
-                Err(e) => {
-                    return Err(e);
-                }
-            };
-
-            Ok(SourceWithIncludes { path, includes })
-        }));
+        let includes = extract_includes(&path, includes, virtual_paths)?;
+        results.push(SourceWithIncludes { path, includes });
     }
-
-    let mut results = Vec::new();
-    for handle in handles {
-        let res = handle.join().map_err(|_| anyhow!("Join error"))?;
-        results.push(res?);
-    }
-
     Ok(results)
 }
 
 static INCLUDE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r##"^\s*#\s*include\s*(["<])([^">]*)[">]"##).unwrap());
 
+/// An `#include` directive: whether it uses quotes, and the name it includes.
+type Directive = (bool, PathBuf);
+
+type DirectiveCache = Arc<RwLock<HashMap<PathBuf, Arc<Vec<Directive>>>>>;
+static DIRECTIVE_CACHE: LazyLock<DirectiveCache> = LazyLock::new(Default::default);
+
+/// Reads the `#include` directives of a file.
+///
+/// Many build steps include the same headers, so each file is read only once
+/// per process. Where its includes resolve to depends on the include
+/// directories of a step and isn't cached here.
+fn include_directives(path: &Path) -> Result<Arc<Vec<Directive>>> {
+    if let Some(directives) = DIRECTIVE_CACHE.read().unwrap().get(path) {
+        return Ok(directives.clone());
+    }
+    let f =
+        File::open(path).map_err(|e| anyhow!("Failed to open file {}: {}", path.display(), e))?;
+    let mut directives = Vec::new();
+    for line in BufReader::new(f).lines() {
+        // Usually this means the file isn't UTF-8 and we can skip the rest.
+        let Ok(line) = line else {
+            break;
+        };
+        if let Some(captures) = INCLUDE_REGEX.captures(&line) {
+            let quoted = captures.get(1).unwrap().as_str() == "\"";
+            directives.push((quoted, PathBuf::from(captures.get(2).unwrap().as_str())));
+        }
+    }
+    let directives = Arc::new(directives);
+    DIRECTIVE_CACHE
+        .write()
+        .unwrap()
+        .insert(path.to_path_buf(), directives.clone());
+    Ok(directives)
+}
+
 /// Given a C-like source, try to resolve includes.
 ///
 /// Includes are generally of the form `#include <name>` or `#include "name"`
 pub fn extract_includes(
-    path: &PathBuf,
+    path: &Path,
     include_dirs: &[PathBuf],
     virtual_paths: Option<&HashMap<PathBuf, PathBuf>>,
 ) -> Result<Vec<PathBuf>> {
-    let f =
-        File::open(path).map_err(|e| anyhow!("Failed to open file {}: {}", path.display(), e))?;
-    let reader = BufReader::new(f);
     let mut result = Vec::new();
     let parent_dir = PathBuf::from(path.parent().unwrap());
 
-    let lines = reader.lines();
-
-    for line in lines {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => {
-                // Usually this means the file isn't UTF-8 and we can skip.
-                return Ok(result);
-            }
-        };
-
-        if let Some(captures) = INCLUDE_REGEX.captures(&line) {
-            let inc_type = captures.get(1).unwrap().as_str();
-            let relative_path = PathBuf::from(captures.get(2).unwrap().as_str());
-
-            if inc_type == "\"" {
-                if let Some(p) = try_resolve(&parent_dir, &relative_path, virtual_paths) {
-                    result.push(p);
-                    continue;
-                }
-            }
-
-            if let Some(p) = include_dirs
-                .iter()
-                .find_map(|i| try_resolve(i, &relative_path, virtual_paths))
-            {
+    for (quoted, relative_path) in include_directives(path)?.iter() {
+        if *quoted {
+            if let Some(p) = try_resolve(&parent_dir, relative_path, virtual_paths) {
                 result.push(p);
+                continue;
             }
+        }
+
+        if let Some(p) = include_dirs
+            .iter()
+            .find_map(|i| try_resolve(i, relative_path, virtual_paths))
+        {
+            result.push(p);
         }
     }
 
