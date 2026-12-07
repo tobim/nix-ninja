@@ -111,6 +111,10 @@ let
     # allowed by text output.
     NIX_NO_SELF_RPATH = true;
 
+    # nix-ninja submits the output itself, and fixup would write to `$out`,
+    # for example the propagated build inputs to `$out/nix-support`.
+    dontFixup = true;
+
     __contentAddressed = true;
     outputHashMode = "text";
     outputHashAlgo = "sha256";
