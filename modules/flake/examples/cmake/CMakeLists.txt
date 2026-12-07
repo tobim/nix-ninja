@@ -27,3 +27,11 @@ add_custom_command(
 # `cmake_object_order_depends_target_hello`.
 add_executable(hello main.cpp ${CMAKE_CURRENT_BINARY_DIR}/greeting.h)
 target_include_directories(hello PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+# Links a build output into the source tree, like a compilation database
+# export. The target's own output, CMakeFiles/link-greeting, never exists.
+add_custom_target(link-greeting ALL
+  COMMAND ${CMAKE_COMMAND} -E create_symlink
+          ${CMAKE_CURRENT_BINARY_DIR}/greeting.h ${CMAKE_SOURCE_DIR}/greeting.h
+  BYPRODUCTS ${CMAKE_SOURCE_DIR}/greeting.h
+  DEPENDS greeting.h)

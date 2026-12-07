@@ -74,6 +74,9 @@ struct Task {
     output_paths: Vec<(FileId, PathBuf)>,
     /// The distinct build paths of the outputs.
     outputs: Vec<PathBuf>,
+    /// The build paths of the files the step names explicitly, such as the
+    /// source a compile step compiles.
+    explicit_inputs: HashSet<PathBuf>,
 }
 
 impl Deref for Task {
@@ -98,6 +101,9 @@ pub struct RunnerConfig {
     pub build_dir: PathBuf,
     pub store_dir: StoreDir,
     pub is_output_derivation: bool,
+    /// Discover the includes of every generated input of a compile step,
+    /// not only of a generated source it compiles.
+    pub scan_generated_headers: bool,
 }
 
 /// Runner is an async runtime that spawns threads for each task.
@@ -395,17 +401,24 @@ impl Runner {
                 input_set.insert(input.build_path.clone(), input);
             }
         }
+        let mut explicit_inputs = HashSet::new();
+        for fid in build.explicit_ins() {
+            for input in self.resolve_input(files, *fid)? {
+                explicit_inputs.insert(input.build_path);
+            }
+        }
 
         // CMake also declares outputs by their absolute path, for example
         // `build gen.h | /abs/build/gen.h`. Tasks run in another directory, so
-        // map outputs inside the build directory to their relative path.
+        // map absolute outputs to their path relative to the build directory.
         let mut output_paths: Vec<(FileId, PathBuf)> = Vec::new();
         let mut outputs: Vec<PathBuf> = Vec::new();
         for fid in build.outs() {
             let name = PathBuf::from(&files.by_id[*fid].name);
-            let path = match name.strip_prefix(&self.config.build_dir) {
-                Ok(relative) if name.is_absolute() => relative.to_path_buf(),
-                _ => name,
+            let path = if name.is_absolute() {
+                relative_from(&name, &self.config.build_dir).unwrap_or(name)
+            } else {
+                name
             };
             if !outputs.contains(&path) {
                 outputs.push(path.clone());
@@ -486,6 +499,7 @@ impl Runner {
             inputs,
             output_paths,
             outputs,
+            explicit_inputs,
         })
     }
 }
@@ -621,7 +635,8 @@ fn build_task_derivation(
     let mut outputs: Vec<String> = Vec::new();
     for output_path in &task.outputs {
         // Declare a content addressed output.
-        let normalized_name = normalize_output(&output_path.to_string_lossy());
+        let location = output_location(output_path);
+        let normalized_name = normalize_output(&location.to_string_lossy());
         drv.outputs.insert(
             normalized_name.parse()?,
             DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
@@ -637,7 +652,7 @@ fn build_task_derivation(
             "{}:{}:{}",
             placeholder.render().display(),
             output_path.display(),
-            output_path.display(),
+            location.display(),
         );
         outputs.push(encoded);
     }
@@ -805,11 +820,21 @@ fn handle_derivation_result(
     mut drv: Derivation,
     config: &RunnerConfig,
 ) -> Result<SingleDerivedPath> {
-    // Collect built inputs when deps == "gcc" for dynamic dependency discovery
+    // Collect built inputs when deps == "gcc" for dynamic dependency discovery.
+    //
+    // By default only a generated source the step compiles is scanned. The
+    // generated headers a step gets as implicit or order-only inputs are
+    // declared by the build system, and so are the generated headers they
+    // include. Scanning them would cost a discovery derivation per compile
+    // step that has any. A header they include that nobody declared fails
+    // the compilation; `scan_generated_headers` covers that case.
     let built_inputs: Vec<DerivedFile> = if task.deps.as_ref() == Some(&"gcc".to_string()) {
         task.inputs
             .iter()
             .filter(|input| matches!(input.derived_path, SingleDerivedPath::Built { .. }))
+            .filter(|input| {
+                config.scan_generated_headers || task.explicit_inputs.contains(&input.build_path)
+            })
             .cloned()
             .collect()
     } else {
@@ -966,15 +991,32 @@ fn new_opaque_file(
 }
 
 fn new_built_file(derived_path: SingleDerivedPath, build_path: PathBuf) -> DerivedFile {
-    let output_name = normalize_output(&build_path.to_string_lossy());
+    let location = output_location(&build_path);
+    let output_name = normalize_output(&location.to_string_lossy());
     DerivedFile {
         derived_path: SingleDerivedPath::Built {
             drv_path: Arc::new(derived_path),
             output: output_name.parse().expect("invalid output name"),
         },
-        build_path: build_path.clone(),
-        rel_path: Some(build_path),
+        build_path,
+        rel_path: Some(location),
     }
+}
+
+/// Where an output appears inside its derivation output.
+///
+/// That is its build path, except that an output outside the build
+/// directory, such as `../compile_commands.json`, must not escape the
+/// derivation output, so `..` becomes `_up`.
+pub fn output_location(build_path: &Path) -> PathBuf {
+    build_path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::ParentDir => Some(std::ffi::OsStr::new("_up")),
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a build directory entry belongs to the configure step itself rather
@@ -1157,5 +1199,14 @@ mod tests {
         for (cmdline, expected) in cases {
             assert_eq!(relativize_cmdline(cmdline, build_dir), expected);
         }
+    }
+
+    #[test]
+    fn output_location_stays_inside_the_output() {
+        assert_eq!(output_location(Path::new("sub/a.o")), Path::new("sub/a.o"));
+        assert_eq!(
+            output_location(Path::new("../compile_commands.json")),
+            Path::new("_up/compile_commands.json")
+        );
     }
 }

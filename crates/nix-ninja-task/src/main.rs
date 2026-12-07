@@ -109,6 +109,8 @@ fn main() -> Result<()> {
         std::process::exit(exit_code);
     }
 
+    create_missing_outputs(&outputs)?;
+
     // Fix ELF RPATH to ensure it's linked against /nix/store paths rather
     // than relative path binaries in the build dir.
     patchelf::fix_rpaths(cli.store_dir.to_path(), &outputs)?;
@@ -182,6 +184,30 @@ fn materialize_store_symlinks(store_dir: &Path, root: &Path, dir: &Path) -> Resu
         } else if metadata.is_dir() {
             materialize_store_symlinks(store_dir, root, &path)?;
         }
+    }
+    Ok(())
+}
+
+/// Creates an empty file for each output the command didn't produce.
+///
+/// Ninja doesn't require a command to produce its outputs. CMake, for
+/// example, declares an output for every custom target that never exists.
+/// A derivation output must exist, though. A symlink whose target doesn't
+/// exist counts as missing too, because its target can't be copied.
+fn create_missing_outputs(outputs: &[DerivedFile]) -> Result<()> {
+    for output in outputs {
+        let path = &output.build_path;
+        if path.exists() {
+            continue;
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            fs::remove_file(path)?;
+        }
+        println!(
+            "nix-ninja-task: The command didn't produce {}, creating it empty",
+            path.display()
+        );
+        fs::write(path, b"")?;
     }
     Ok(())
 }

@@ -57,6 +57,16 @@ pub struct Cli {
     #[arg(long, default_value = "false", env = "NIX_NINJA_DRV", hide = true)]
     pub is_output_derivation: bool,
 
+    /// Discover the includes of every generated header a compile step uses,
+    /// not only of a generated source it compiles
+    #[arg(
+        long,
+        default_value = "false",
+        env = "NIX_NINJA_SCAN_GENERATED_HEADERS",
+        hide = true
+    )]
+    pub scan_generated_headers: bool,
+
     /// Inside a derivation, collect the files of all targets into one output
     #[arg(long, default_value = "false", env = "NIX_NINJA_COLLECT", hide = true)]
     pub collect: bool,
@@ -196,6 +206,7 @@ fn build(cli: &Cli, build_dir: &Path, rpc_client: &Arc<BuilderRpcClient>) -> Res
         build_dir: build_dir.to_path_buf(),
         store_dir: cli.store_dir.clone(),
         is_output_derivation: cli.is_output_derivation,
+        scan_generated_headers: cli.scan_generated_headers,
     };
 
     build::build(
