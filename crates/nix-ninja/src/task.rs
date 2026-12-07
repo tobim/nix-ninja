@@ -25,7 +25,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
-    sync::{mpsc, Arc, LazyLock, Mutex},
+    sync::{mpsc, Arc, Condvar, LazyLock, Mutex},
 };
 use walkdir::WalkDir;
 use which::which;
@@ -121,6 +121,8 @@ pub struct Runner {
     build_dir_inputs: HashMap<FileId, DerivedFile>,
 
     tx: mpsc::Sender<BuildResult>,
+    /// Limits how many steps are written at once.
+    workers: Arc<Semaphore>,
     rx: mpsc::Receiver<BuildResult>,
     tools: Tools,
     rpc_client: Arc<BuilderRpcClient>,
@@ -169,6 +171,11 @@ impl Runner {
         Ok(Runner {
             derived_files: HashMap::new(),
             phony_files: HashMap::new(),
+            // Writing a step mostly waits for the daemon, so allow as many as
+            // the connection pool to it.
+            workers: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(4, |n| n.get() + 1),
+            )),
             build_dir_inputs: HashMap::new(),
             tx,
             rx,
@@ -229,7 +236,9 @@ impl Runner {
 
         let config = self.config.clone();
         let rpc_client = self.rpc_client.clone();
+        let permit = self.workers.acquire();
         std::thread::spawn(move || {
+            let _permit = permit;
             let (derived_path, err) =
                 match build_task_derivation(tools.clone(), &rpc_client, task.clone()) {
                     Ok(drv) => match handle_derivation_result(
@@ -1047,29 +1056,69 @@ fn new_opaque_file(
     })
 }
 
+/// A counting semaphore.
+struct Semaphore {
+    permits: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// Returns its permit to the semaphore when dropped.
+struct Permit(Arc<Semaphore>);
+
+impl Semaphore {
+    fn new(permits: usize) -> Self {
+        Semaphore {
+            permits: Mutex::new(permits),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Waits for a permit.
+    fn acquire(self: &Arc<Self>) -> Permit {
+        let mut permits = self.permits.lock().unwrap();
+        while *permits == 0 {
+            permits = self.freed.wait(permits).unwrap();
+        }
+        *permits -= 1;
+        Permit(self.clone())
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *self.0.permits.lock().unwrap() += 1;
+        self.0.freed.notify_one();
+    }
+}
+
 /// Uploads a file to the store, once per process.
 ///
 /// The include scans of different steps find the same headers, and the
 /// steps run on different threads, so remember every upload by the file's
 /// canonical path.
 fn upload_once(rpc_client: &BuilderRpcClient, canonical_path: &Path) -> Result<StorePath> {
-    static UPLOADS: LazyLock<Mutex<HashMap<PathBuf, StorePath>>> = LazyLock::new(Default::default);
-    if let Some(store_path) = UPLOADS.lock().unwrap().get(canonical_path) {
+    type Slot = Arc<Mutex<Option<StorePath>>>;
+    static UPLOADS: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Default::default);
+    let slot = UPLOADS
+        .lock()
+        .unwrap()
+        .entry(canonical_path.to_path_buf())
+        .or_default()
+        .clone();
+    // Holding the file's slot while uploading makes other threads that want
+    // the same file wait for this upload instead of starting their own.
+    let mut slot = slot.lock().unwrap();
+    if let Some(store_path) = &*slot {
         return Ok(store_path.clone());
     }
     let name = canonical_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "source".to_string());
-    // Two threads may upload the same file at once, which is harmless: the
-    // upload is content-addressed.
     let store_path = stats::time("upload a file", || {
         rpc_client.add_to_store_nar(&name, canonical_path)
     })?;
-    UPLOADS
-        .lock()
-        .unwrap()
-        .insert(canonical_path.to_path_buf(), store_path.clone());
+    *slot = Some(store_path.clone());
     Ok(store_path)
 }
 
