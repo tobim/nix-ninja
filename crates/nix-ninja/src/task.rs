@@ -538,7 +538,9 @@ impl Runner {
         // their build-dir-relative locations, so move in-tree absolute paths
         // there. They stay absolute, because commands may `cd` elsewhere.
         let cmdline = build.cmdline.as_ref().map(|cmdline| {
-            relocate_cmdline(cmdline, &self.config.build_dir, Path::new(TASK_BUILD_DIR))
+            let cmdline =
+                relocate_cmdline(cmdline, &self.config.build_dir, Path::new(TASK_BUILD_DIR));
+            normalize_parent_dirs(&cmdline)
         });
         // Here, in-tree files are found relative to the build directory
         // (mirroring `relative_from` in `new_opaque_file`).
@@ -1283,6 +1285,43 @@ fn relocate_cmdline(cmdline: &str, build_dir: &Path, task_build_dir: &Path) -> S
     replace_dirs(cmdline, &replacements)
 }
 
+/// Removes `..` and `.` components from the paths in a command line, so that
+/// `/src/test/../include` becomes `/src/include`.
+///
+/// A task's sandbox has only the directories that contain its inputs, and
+/// resolving `test/..` needs `test` to exist. In the sandbox every directory
+/// is a real one, so removing a component lexically doesn't change where a
+/// path leads.
+fn normalize_parent_dirs(cmdline: &str) -> String {
+    static PATH: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"[A-Za-z0-9._+@~/-]*/[A-Za-z0-9._+@~/-]*").unwrap());
+    PATH.replace_all(cmdline, |captures: &regex::Captures| {
+        let path = &captures[0];
+        if !path.split('/').any(|c| c == "." || c == "..") {
+            return path.to_string();
+        }
+        let absolute = path.starts_with('/');
+        let mut components: Vec<&str> = Vec::new();
+        for component in path.split('/') {
+            match component {
+                "" | "." => {}
+                ".." if components.last().is_some_and(|c| *c != "..") => {
+                    components.pop();
+                }
+                ".." if absolute => {}
+                _ => components.push(component),
+            }
+        }
+        let joined = components.join("/");
+        match (absolute, joined.is_empty()) {
+            (true, _) => format!("/{joined}"),
+            (false, true) => ".".to_string(),
+            (false, false) => joined,
+        }
+    })
+    .into_owned()
+}
+
 /// Replaces each `dir` with its `whole` where it is a complete path, and
 /// `dir/` with its `prefix` where more components follow, in a single pass.
 ///
@@ -1470,6 +1509,23 @@ mod tests {
                 relocate_cmdline(cmdline, build_dir, task_build_dir),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn normalize_parent_dirs_removes_dot_dot() {
+        let cases = [
+            (
+                "g++ -I/build/dep/test/../src -I/build/dep/test/.. -c x.cpp",
+                "g++ -I/build/dep/src -I/build/dep -c x.cpp",
+            ),
+            ("cat ../../dep/a/../b.h", "cat ../../dep/b.h"),
+            ("cd . && ls ./a/./b", "cd . && ls a/b"),
+            ("g++ -c /build/src/x.cpp", "g++ -c /build/src/x.cpp"),
+            ("cat dir/.hidden ../x", "cat dir/.hidden ../x"),
+        ];
+        for (cmdline, expected) in cases {
+            assert_eq!(normalize_parent_dirs(cmdline), expected);
         }
     }
 
