@@ -32,7 +32,6 @@ let
     nativeBuildInputs = [
       coreutils
       meson
-      nix
       nix-ninja
       nix-ninja-task
       patchelf
@@ -41,6 +40,10 @@ let
     requiredSystemFeatures = [ "builder-rpc-v0" ];
 
     preConfigure = ''
+      # Only the binary: as a build input, nix's dev output would propagate
+      # its libraries' dependencies, such as boost, into the package's search
+      # paths.
+      export PATH="${lib.getBin nix}/bin:$PATH"
       export NIX_NINJA_DRV="true"
       export NINJA="${nix-ninja}/bin/nix-ninja"
       export NIX_CONFIG="extra-experimental-features = nix-command ca-derivations dynamic-derivations"

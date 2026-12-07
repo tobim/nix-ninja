@@ -50,7 +50,6 @@ let
       cmake
       coreutils
       ninja
-      nix
       nix-ninja
       nix-ninja-task
       patchelf
@@ -91,6 +90,10 @@ let
     ] ++ cmakeFlags;
 
     preConfigure = ''
+      # Only the binary: as a build input, nix's dev output would propagate
+      # its libraries' dependencies, such as boost, into the package's search
+      # paths.
+      export PATH="${lib.getBin nix}/bin:$PATH"
       export NIX_NINJA_DRV="true"
       export NIX_CONFIG="extra-experimental-features = nix-command ca-derivations dynamic-derivations"
     '' + args'.preConfigure or "";
