@@ -39,6 +39,11 @@ let
 
     requiredSystemFeatures = [ "builder-rpc-v0" ];
 
+    # Configuring and writing the build graph mostly add files and
+    # derivations to the store, so it's cheaper here than on a remote builder
+    # that would have to send all of them back.
+    preferLocalBuild = true;
+
     preConfigure = ''
       # Only the binary: as a build input, nix's dev output would propagate
       # its libraries' dependencies, such as boost, into the package's search

@@ -57,6 +57,11 @@ let
 
     requiredSystemFeatures = [ "builder-rpc-v0" ];
 
+    # Configuring and writing the build graph mostly add files and
+    # derivations to the store, so it's cheaper here than on a remote builder
+    # that would have to send all of them back.
+    preferLocalBuild = true;
+
     # CMake runs the build tool during configuration, for example for
     # `try_compile` and `check_cxx_source_compiles`, so it gets the real ninja.
     # nix-ninja only builds the requested target afterwards.
