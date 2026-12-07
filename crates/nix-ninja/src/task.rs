@@ -1,5 +1,6 @@
 use crate::local;
 use crate::relative_from::relative_from;
+use crate::stats;
 use crate::subtool::dynamic_task;
 use anyhow::{anyhow, Context, Error, Result};
 use deps_infer::c_include_parser;
@@ -863,7 +864,9 @@ fn handle_derivation_result(
                 drv,
                 built_inputs,
             )?;
-            let dynamic_drv_path = rpc_client.add_drv_to_store(&config.store_dir, &dynamic_drv)?;
+            let dynamic_drv_path = stats::time("write a derivation", || {
+                rpc_client.add_drv_to_store(&config.store_dir, &dynamic_drv)
+            })?;
             Ok(SingleDerivedPath::Built {
                 drv_path: Arc::new(SingleDerivedPath::Opaque(dynamic_drv_path)),
                 output: "out".parse().unwrap(),
@@ -891,11 +894,15 @@ fn handle_derivation_result(
                 &config.store_dir,
             )?;
 
-            let drv_path = rpc_client.add_drv_to_store(&config.store_dir, &drv)?;
+            let drv_path = stats::time("write a derivation", || {
+                rpc_client.add_drv_to_store(&config.store_dir, &drv)
+            })?;
             Ok(SingleDerivedPath::Opaque(drv_path))
         }
     } else {
-        let drv_path = rpc_client.add_drv_to_store(&config.store_dir, &drv)?;
+        let drv_path = stats::time("write a derivation", || {
+            rpc_client.add_drv_to_store(&config.store_dir, &drv)
+        })?;
         Ok(SingleDerivedPath::Opaque(drv_path))
     }
 }
@@ -992,7 +999,9 @@ fn new_opaque_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "source".to_string());
-    let store_path = rpc_client.add_to_store_nar(&name, &canonical_path)?;
+    let store_path = stats::time("upload a file", || {
+        rpc_client.add_to_store_nar(&name, &canonical_path)
+    })?;
 
     Ok(DerivedFile {
         derived_path: SingleDerivedPath::Opaque(store_path),
@@ -1173,7 +1182,9 @@ pub fn discover_c_includes(
     files: Vec<PathBuf>,
     virtual_paths: Option<HashMap<PathBuf, PathBuf>>,
 ) -> Result<(Vec<DerivedFile>, Vec<StorePath>)> {
-    let c_includes = c_include_parser::retrieve_c_includes(cmdline, files.clone(), virtual_paths)?;
+    let c_includes = stats::time("scan includes", || {
+        c_include_parser::retrieve_c_includes(cmdline, files.clone(), virtual_paths)
+    })?;
     let mut discovered_deps = Vec::new();
     let mut discovered_store_paths = Vec::new();
 

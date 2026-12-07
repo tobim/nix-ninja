@@ -1,3 +1,4 @@
+use crate::stats;
 use crate::task;
 use anyhow::bail;
 use anyhow::{anyhow, Result};
@@ -38,7 +39,7 @@ pub fn build(
         bail!("no targets given");
     }
 
-    let mut loader = load_file(build_filename)?;
+    let mut loader = stats::time("parse build.ninja", || load_file(build_filename))?;
 
     let tools = task::Tools::new(&config.store_dir)?;
 
@@ -53,7 +54,9 @@ pub fn build(
             scan_generated_headers: config.scan_generated_headers,
         },
     )?;
-    runner.read_build_dir(&mut loader.graph.files)?;
+    stats::time("upload build directory", || {
+        runner.read_build_dir(&mut loader.graph.files)
+    })?;
 
     let mut scheduler = Scheduler::new(&mut loader.graph, &mut runner);
 
@@ -65,7 +68,7 @@ pub fn build(
         scheduler.want_file(fid)?;
         target_fids.push((name, fid));
     }
-    scheduler.run()?;
+    stats::time("schedule all steps (wall clock)", || scheduler.run())?;
 
     // Targets may overlap, for example a phony target and one of its inputs.
     let mut outputs: HashMap<PathBuf, DerivedFile> = HashMap::new();
@@ -330,7 +333,9 @@ impl<'a> Scheduler<'a> {
                 let build = &self.graph.builds[bid];
                 self.build_states.set(bid, BuildState::Running);
                 // println!("Writing derivation for {:?} at {:?}", &bid, &build.location);
-                self.runner.start(&mut self.graph.files, bid, build)?;
+                stats::time("prepare a step (scheduler thread)", || {
+                    self.runner.start(&mut self.graph.files, bid, build)
+                })?;
                 made_progress = true;
             }
 
@@ -338,7 +343,9 @@ impl<'a> Scheduler<'a> {
                 continue;
             }
 
-            let bid = self.runner.wait(&mut self.graph.files)?;
+            let bid = stats::time("wait for a worker (scheduler thread)", || {
+                self.runner.wait(&mut self.graph.files)
+            })?;
             // println!("Derivation for build {:?} has been written", &bid);
             self.ready_dependents(bid);
         }

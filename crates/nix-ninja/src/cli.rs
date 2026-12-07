@@ -1,6 +1,7 @@
 use crate::build::{self, BuildConfig, BuildOutput};
 use crate::collect::{self, Collect};
 use crate::local;
+use crate::stats;
 use crate::subtool::dynamic_task;
 use anyhow::{anyhow, Context as _, Result};
 use clap::Parser;
@@ -109,7 +110,10 @@ pub fn run() -> Result<()> {
     }
 
     let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
-    let output = build(&cli, &build_dir, &rpc_client)?;
+    let output = stats::time("build graph (wall clock)", || {
+        build(&cli, &build_dir, &rpc_client)
+    })?;
+    stats::report();
     if cli.is_output_derivation {
         let final_drv = if let Some(command) = &cli.install {
             collect::collect_derivation(
