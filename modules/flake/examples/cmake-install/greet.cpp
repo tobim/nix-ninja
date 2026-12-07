@@ -1,5 +1,5 @@
 #include "greet.h"
 
 std::string greeting() {
-  return "Hello";
+  return GREETING_WORD;
 }

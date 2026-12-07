@@ -193,6 +193,8 @@
         name = "example-cmake-install";
         src = ./examples/cmake-install;
         install = true;
+        cacheConfigure = true;
+        configureInputs = [ "greeting-word.txt" ];
       };
 
       example-nix = self.callPackage ./examples/nix { src = inputs.nix; };
