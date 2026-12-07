@@ -91,6 +91,17 @@ fn main() -> Result<()> {
         outputs.push(output);
     }
 
+    // The store paths of the inputs, which are the outputs of other steps or
+    // source files. An installation must not need them.
+    let input_store_paths: std::collections::HashSet<std::ffi::OsString> = inputs
+        .iter()
+        .filter_map(|input| {
+            let path = input.absolute_path(&cli.store_dir);
+            let relative = path.strip_prefix(cli.store_dir.to_path()).ok()?;
+            Some(relative.components().next()?.as_os_str().to_os_string())
+        })
+        .collect();
+
     // The source directory of the derivation needs to have all build inputs
     // symlinked while preserving the original directory hierarchy of the
     // sources. This ensures relative includes and other path-dependent
@@ -139,6 +150,7 @@ fn main() -> Result<()> {
     if let Some(dir) = &cli.materialize {
         let root = fs::canonicalize(dir)?;
         materialize_store_symlinks(cli.store_dir.to_path(), &root, &root)?;
+        patchelf::fix_installed_rpaths(cli.store_dir.to_path(), &root, &input_store_paths)?;
     }
 
     Ok(())

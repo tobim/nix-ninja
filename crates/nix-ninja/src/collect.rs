@@ -108,6 +108,8 @@ pub fn collect_derivation(
     drv.inputs
         .insert(SingleDerivedPath::Opaque(tools.coreutils.clone()));
     drv.inputs
+        .insert(SingleDerivedPath::Opaque(tools.patchelf.clone()));
+    drv.inputs
         .insert(SingleDerivedPath::Opaque(tools.nix_ninja_task.clone()));
 
     let mut inputs = Vec::new();
@@ -131,9 +133,13 @@ pub fn collect_derivation(
     );
     drv.env.insert(
         b"PATH"[..].into(),
-        format!("{}/bin", store_dir.display(&tools.coreutils))
-            .into_bytes()
-            .into(),
+        format!(
+            "{}/bin:{}/bin",
+            store_dir.display(&tools.coreutils),
+            store_dir.display(&tools.patchelf)
+        )
+        .into_bytes()
+        .into(),
     );
     drv.env
         .insert(b"out"[..].into(), placeholder.into_bytes().into());
