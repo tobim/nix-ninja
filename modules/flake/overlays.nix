@@ -124,14 +124,16 @@
         inherit cargoArtifacts;
         pname = "nix-ninja-task";
         cargoExtraArgs = "-p nix-ninja-task";
+        # Every task derivation refers to nix-ninja-task, so a change to its
+        # store path rebuilds every task of every build. Only its own sources
+        # may therefore affect it. The other workspace members aren't needed:
+        # the workspace includes whatever matches `crates/*`.
         src = lib.fileset.toSource {
           root = ../../.;
           fileset = inputs.globset.lib.globs ../../. [
             "Cargo.{toml,lock}"
-            "crates/nix-{libstore,ninja-task}/Cargo.toml"
-            "crates/nix-{libstore,ninja-task}/**/*.rs"
-            "crates/deps-infer/Cargo.toml"
-            "crates/deps-infer/**/*.rs"
+            "crates/nix-ninja-task/Cargo.toml"
+            "crates/nix-ninja-task/**/*.rs"
           ];
         };
       });
