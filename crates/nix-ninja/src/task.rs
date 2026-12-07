@@ -24,7 +24,7 @@ use std::{
     env, fs,
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{mpsc, Arc},
+    sync::{mpsc, Arc, LazyLock, Mutex},
 };
 use walkdir::WalkDir;
 use which::which;
@@ -995,19 +995,39 @@ fn new_opaque_file(
     // AddTempRoot which the daemon refuses. Upload as a NAR-hashed CA
     // object instead, which (unlike a text-CA object) preserves the file
     // mode, notably the executable bit.
-    let name = canonical_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "source".to_string());
-    let store_path = stats::time("upload a file", || {
-        rpc_client.add_to_store_nar(&name, &canonical_path)
-    })?;
+    let store_path = upload_once(rpc_client, &canonical_path)?;
 
     Ok(DerivedFile {
         derived_path: SingleDerivedPath::Opaque(store_path),
         build_path: relative_path,
         rel_path: None, // None for opaque files - store path points directly to file
     })
+}
+
+/// Uploads a file to the store, once per process.
+///
+/// The include scans of different steps find the same headers, and the
+/// steps run on different threads, so remember every upload by the file's
+/// canonical path.
+fn upload_once(rpc_client: &BuilderRpcClient, canonical_path: &Path) -> Result<StorePath> {
+    static UPLOADS: LazyLock<Mutex<HashMap<PathBuf, StorePath>>> = LazyLock::new(Default::default);
+    if let Some(store_path) = UPLOADS.lock().unwrap().get(canonical_path) {
+        return Ok(store_path.clone());
+    }
+    let name = canonical_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "source".to_string());
+    // Two threads may upload the same file at once, which is harmless: the
+    // upload is content-addressed.
+    let store_path = stats::time("upload a file", || {
+        rpc_client.add_to_store_nar(&name, canonical_path)
+    })?;
+    UPLOADS
+        .lock()
+        .unwrap()
+        .insert(canonical_path.to_path_buf(), store_path.clone());
+    Ok(store_path)
 }
 
 fn new_built_file(derived_path: SingleDerivedPath, build_path: PathBuf) -> DerivedFile {
