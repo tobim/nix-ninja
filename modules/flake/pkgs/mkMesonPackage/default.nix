@@ -44,7 +44,7 @@ let
       export NIX_NINJA_DRV="true"
       export NINJA="${nix-ninja}/bin/nix-ninja"
       export NIX_CONFIG="extra-experimental-features = nix-command ca-derivations dynamic-derivations"
-    '';
+    '' + args'.preConfigure or "";
 
     buildPhase = ''
       runHook preBuild
