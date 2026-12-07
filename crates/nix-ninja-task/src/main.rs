@@ -17,7 +17,7 @@ pub struct Cli {
     pub store_dir: StoreDir,
 
     /// Directory prefix to recreate sources via symlinks.
-    #[arg(long = "build-dir", default_value = "/build/source/build")]
+    #[arg(long = "build-dir", default_value = nix_ninja_task::TASK_BUILD_DIR)]
     pub build_dir: PathBuf,
 
     /// Optional build target description.

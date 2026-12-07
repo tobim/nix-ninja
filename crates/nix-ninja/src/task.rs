@@ -14,6 +14,7 @@ use n2::{
 };
 use nix_builder_rpc_client::BuilderRpcClient;
 use nix_ninja_task::derived_file::DerivedFile;
+use nix_ninja_task::TASK_BUILD_DIR;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -64,7 +65,11 @@ struct Task {
     build_deps: BuildDependencies,
     store_dir: StoreDir,
 
+    /// The command as the task runs it.
     cmdline: Option<String>,
+    /// The command with paths relative to the build directory, for scanning
+    /// its includes from here.
+    scan_cmdline: Option<String>,
     desc: Option<String>,
     deps: Option<String>,
 
@@ -428,11 +433,15 @@ impl Runner {
 
         // Meson resolves `files(...)` in custom_target commands to absolute
         // paths at configure time, and CMake uses absolute paths throughout.
-        // Those paths do not exist inside the task sandbox, where inputs are
-        // symlinked at their build-dir-relative locations, so rewrite in-tree
-        // absolute paths to relative ones (mirroring `relative_from` in
-        // `new_opaque_file`).
-        let cmdline = build
+        // Tasks run in another build directory, with inputs symlinked at
+        // their build-dir-relative locations, so move in-tree absolute paths
+        // there. They stay absolute, because commands may `cd` elsewhere.
+        let cmdline = build.cmdline.as_ref().map(|cmdline| {
+            relocate_cmdline(cmdline, &self.config.build_dir, Path::new(TASK_BUILD_DIR))
+        });
+        // Here, in-tree files are found relative to the build directory
+        // (mirroring `relative_from` in `new_opaque_file`).
+        let scan_cmdline = build
             .cmdline
             .as_ref()
             .map(|cmdline| relativize_cmdline(cmdline, &self.config.build_dir));
@@ -443,7 +452,7 @@ impl Runner {
         // step. We tracked files that existed in the build directory
         // beforehand, so we can see if there's anything that matches and add
         // it as an explicit input.
-        if let Some(cmdline) = &cmdline {
+        if let Some(cmdline) = &scan_cmdline {
             let args = shell_words::split(cmdline)?;
             for arg in args {
                 let Some(fid) = files.lookup(&arg) else {
@@ -494,6 +503,7 @@ impl Runner {
             build_deps: build.dependencies.clone(),
             store_dir: self.config.store_dir.clone(),
             cmdline,
+            scan_cmdline,
             desc: build.desc.clone(),
             deps: build.deps.clone(),
             inputs,
@@ -591,11 +601,12 @@ fn build_task_derivation(
                 })
                 .collect();
 
+            let scan_cmdline = task.scan_cmdline.as_deref().unwrap_or(cmdline);
             let (discovered_deps, discovered_store_paths) = discover_c_includes(
                 rpc_client,
                 &task.store_dir,
                 &task.build_dir,
-                cmdline,
+                scan_cmdline,
                 files,
                 None,
             )?;
@@ -1050,23 +1061,42 @@ fn is_configure_internal(name: &std::ffi::OsStr) -> bool {
 /// A path counts only when it ends at a component boundary, so a sibling such
 /// as `/src/build-extra` is left alone.
 fn relativize_cmdline(cmdline: &str, build_dir: &Path) -> String {
-    let mut cmdline = cmdline.to_string();
+    let mut replacements = Vec::new();
     if let Some(dir) = build_dir.to_str() {
-        cmdline = replace_dir(&cmdline, dir, ".", "");
+        replacements.push((dir, ".".to_string(), String::new()));
     }
     if let Some(dir) = build_dir.parent().and_then(|p| p.to_str()) {
-        cmdline = replace_dir(&cmdline, dir, "..", "../");
+        replacements.push((dir, "..".to_string(), "../".to_string()));
     }
-    cmdline
+    replace_dirs(cmdline, &replacements)
 }
 
-/// Replaces `dir` with `whole` where it is a complete path, and `dir/` with
-/// `prefix` where more components follow.
+/// Rewrites absolute paths into the build directory and its parent, the source
+/// directory, to the same paths below `task_build_dir`.
+fn relocate_cmdline(cmdline: &str, build_dir: &Path, task_build_dir: &Path) -> String {
+    let mut replacements = Vec::new();
+    let pairs = [
+        (Some(build_dir), Some(task_build_dir)),
+        (build_dir.parent(), task_build_dir.parent()),
+    ];
+    for (from, to) in pairs {
+        let (Some(from), Some(to)) = (from.and_then(Path::to_str), to.and_then(Path::to_str))
+        else {
+            continue;
+        };
+        replacements.push((from, to.to_string(), format!("{to}/")));
+    }
+    replace_dirs(cmdline, &replacements)
+}
+
+/// Replaces each `dir` with its `whole` where it is a complete path, and
+/// `dir/` with its `prefix` where more components follow, in a single pass.
 ///
-/// An occurrence inside a longer path, such as a store path that happens to
+/// Where several dirs match at the same position, the longest wins. An
+/// occurrence inside a longer path, such as a store path that happens to
 /// contain `dir`, is left alone. Option prefixes like `-I` or `--x=` may
 /// precede it.
-fn replace_dir(s: &str, dir: &str, whole: &str, prefix: &str) -> String {
+fn replace_dirs(s: &str, replacements: &[(&str, String, String)]) -> String {
     fn is_path_char(c: char) -> bool {
         c.is_alphanumeric() || "._-+@~".contains(c)
     }
@@ -1074,28 +1104,51 @@ fn replace_dir(s: &str, dir: &str, whole: &str, prefix: &str) -> String {
         c.is_whitespace() || "'\"=,:;()&|<>".contains(c)
     }
 
+    let mut candidates: Vec<&(&str, String, String)> =
+        replacements.iter().filter(|r| !r.0.is_empty()).collect();
+    candidates.sort_by_key(|r| std::cmp::Reverse(r.0.len()));
+
     let mut out = String::with_capacity(s.len());
     let mut pos = 0;
-    while let Some(found) = s[pos..].find(dir) {
-        let start = pos + found;
-        let end = start + dir.len();
+    while let Some(start) = candidates
+        .iter()
+        .filter_map(|r| s[pos..].find(r.0).map(|found| pos + found))
+        .min()
+    {
         out.push_str(&s[pos..start]);
-        pos = end;
 
         let word_start = s[..start]
             .char_indices()
             .rev()
             .find(|&(_, c)| is_word_delimiter(c))
             .map_or(0, |(i, c)| i + c.len_utf8());
-        let mut after = s[end..].chars();
-        match after.next() {
-            _ if s[word_start..start].contains('/') => out.push_str(dir),
-            Some(c) if is_path_char(c) => out.push_str(dir),
-            Some('/') if after.next().is_some_and(is_path_char) => {
-                out.push_str(prefix);
-                pos += 1;
+        let embedded = s[word_start..start].contains('/');
+
+        // The longest dir at this position that ends at a path boundary.
+        let replaced = candidates
+            .iter()
+            .filter(|(dir, _, _)| !embedded && s[start..].starts_with(dir))
+            .find_map(|(dir, whole, prefix)| {
+                let end = start + dir.len();
+                let mut after = s[end..].chars();
+                match after.next() {
+                    Some(c) if is_path_char(c) => None,
+                    Some('/') if after.next().is_some_and(is_path_char) => {
+                        Some((prefix.as_str(), end + 1))
+                    }
+                    _ => Some((whole.as_str(), end)),
+                }
+            });
+        match replaced {
+            Some((replacement, end)) => {
+                out.push_str(replacement);
+                pos = end;
             }
-            _ => out.push_str(whole),
+            None => {
+                // Dirs start with `/`, so this advances by one character.
+                out.push_str(&s[start..start + 1]);
+                pos = start + 1;
+            }
         }
     }
     out.push_str(&s[pos..]);
@@ -1198,6 +1251,29 @@ mod tests {
         ];
         for (cmdline, expected) in cases {
             assert_eq!(relativize_cmdline(cmdline, build_dir), expected);
+        }
+    }
+
+    #[test]
+    fn relocate_cmdline_keeps_paths_absolute() {
+        let build_dir = Path::new("/build/src/build");
+        let task_build_dir = Path::new("/build/source/build");
+        let cases = [
+            (
+                "cd /build/src/build/sub && flatc -I /build/src/fbs /build/src/fbs/a.fbs",
+                "cd /build/source/build/sub && flatc -I /build/source/fbs /build/source/fbs/a.fbs",
+            ),
+            (
+                "g++ -I/build/src -I/build/src/build -c /build/src/x.cpp",
+                "g++ -I/build/source -I/build/source/build -c /build/source/x.cpp",
+            ),
+            ("ls /build/src/build2", "ls /build/source/build2"),
+        ];
+        for (cmdline, expected) in cases {
+            assert_eq!(
+                relocate_cmdline(cmdline, build_dir, task_build_dir),
+                expected
+            );
         }
     }
 
