@@ -499,12 +499,26 @@ impl Runner {
     }
 
     fn new_task(&mut self, files: &mut graph::GraphFiles, build: &Build) -> Result<Task> {
-        // Iterate over all explict, implicit and order-only dependencies as
-        // they must all be linked into the derivation's source directory.
+        // Explicit and implicit inputs are linked into the derivation's source
+        // directory, and so are order-only inputs the command may read.
         let mut input_set: HashMap<PathBuf, DerivedFile> = HashMap::new();
-        for fid in build.ordering_ins() {
+        for fid in build.dirtying_ins() {
             for input in self.resolve_input(files, *fid)? {
                 input_set.insert(input.build_path.clone(), input);
+            }
+        }
+        // Ninja doesn't run a step again when only an order-only input
+        // changed. A compile step that reports its dependencies in a depfile
+        // reads an order-only input only if it includes it, which needs a
+        // header. Leaving out the others, such as a generated source of the
+        // same target, keeps the step's derivation the same when they change.
+        let reads_only_headers = build.deps.as_deref() == Some("gcc");
+        for fid in &build.ordering_ins()[build.dirtying_ins().len()..] {
+            for input in self.resolve_input(files, *fid)? {
+                if reads_only_headers && !may_be_header(&input.build_path) {
+                    continue;
+                }
+                input_set.entry(input.build_path.clone()).or_insert(input);
             }
         }
         let mut explicit_inputs = HashSet::new();
@@ -1271,6 +1285,19 @@ fn relativize_cmdline(cmdline: &str, build_dir: &Path) -> String {
     replace_dirs(cmdline, &replacements)
 }
 
+/// Whether a C or C++ compiler may read `path` through an `#include`: a file
+/// with a header extension, a precompiled header, or a file without an
+/// extension, as some generated headers have.
+fn may_be_header(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "h", "hh", "hpp", "hxx", "h++", "H", "inc", "inl", "ipp", "tpp", "tcc", "txx", "def",
+        "gch", "pch",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| EXTENSIONS.contains(&extension))
+}
+
 /// Rewrites absolute paths into the build directory and its parent, the source
 /// directory, to the same paths below `task_build_dir`.
 fn relocate_cmdline(cmdline: &str, build_dir: &Path, task_build_dir: &Path) -> String {
@@ -1572,6 +1599,22 @@ mod tests {
         ];
         for (cmdline, expected) in cases {
             assert_eq!(normalize_parent_dirs(cmdline), expected);
+        }
+    }
+
+    #[test]
+    fn may_be_header_keeps_only_what_an_include_can_read() {
+        for path in [
+            "fbs/index.hpp",
+            "config.h",
+            "x.inc",
+            "pch.hxx.gch",
+            "gen/stamp",
+        ] {
+            assert!(may_be_header(Path::new(path)), "{path}");
+        }
+        for path in ["src/config.cpp", "a.whl", "compile_commands.json", "x.o"] {
+            assert!(!may_be_header(Path::new(path)), "{path}");
         }
     }
 
