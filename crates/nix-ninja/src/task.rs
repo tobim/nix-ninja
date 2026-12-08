@@ -634,8 +634,13 @@ fn build_task_derivation(
         }
     };
 
+    let output_names: Vec<String> = task
+        .outputs
+        .iter()
+        .map(|path| normalize_output(&output_location(path).to_string_lossy()))
+        .collect();
     let mut drv = Derivation::new(
-        "ninja-build".parse()?,
+        derivation_name(&task.outputs, &output_names).parse()?,
         task.system.clone().into_bytes().into(),
         format!(
             "{}/bin/nix-ninja-task",
@@ -759,10 +764,9 @@ fn build_task_derivation(
 
     // Add all ninja build outputs.
     let mut outputs: Vec<String> = Vec::new();
-    for output_path in &task.outputs {
+    for (output_path, normalized_name) in task.outputs.iter().zip(&output_names) {
         // Declare a content addressed output.
         let location = output_location(output_path);
-        let normalized_name = normalize_output(&location.to_string_lossy());
         drv.outputs.insert(
             normalized_name.parse()?,
             DerivationOutput::CAFloating(ContentAddressMethodAlgorithm::NixArchive(
@@ -772,7 +776,7 @@ fn build_task_derivation(
 
         // Create a placeholder and encode output for nix-ninja-task.
         let placeholder = Placeholder::standard_output(
-            &OutputName::from_str(&normalized_name).context("While creating placeholder")?,
+            &OutputName::from_str(normalized_name).context("While creating placeholder")?,
         );
         let encoded = format!(
             "{}:{}:{}",
@@ -1394,6 +1398,48 @@ fn normalize_output(output: &str) -> String {
     output.replace('/', "-")
 }
 
+/// The longest name of a store path that Nix accepts.
+const MAX_STORE_PATH_NAME_LEN: usize = 211;
+
+/// Names a task's derivation after the file name of its first output, such as
+/// `index.cpp.o`, so that build logs and store paths show what a step builds.
+///
+/// The name of an output's store path is the derivation name followed by `-`
+/// and the output name. A task with discovered dependencies also gets store
+/// paths named `<name>.drv.drv` and `drv-<name>.json`. The name is shortened
+/// from the front, keeping the extension, so that all of them fit.
+fn derivation_name(outputs: &[PathBuf], output_names: &[String]) -> String {
+    const FALLBACK: &str = "ninja-build";
+    let longest_output_name = output_names.iter().map(String::len).max().unwrap_or(0);
+    let budget = MAX_STORE_PATH_NAME_LEN
+        .saturating_sub(longest_output_name + 1)
+        .min(MAX_STORE_PATH_NAME_LEN - "drv-.json".len());
+    let Some(file_name) = outputs.first().and_then(|path| path.file_name()) else {
+        return FALLBACK.to_string();
+    };
+    // Nix allows only these characters in store path names.
+    let sanitized: String = file_name
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "+-._?=".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // Only ASCII is left, so any byte index is a character boundary.
+    let shortened = &sanitized[sanitized.len().saturating_sub(budget)..];
+    // A name must not start with a period.
+    let name = shortened.trim_start_matches('.');
+    if name.is_empty() {
+        FALLBACK.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Discovers C include dependencies from a command line and input files.
 /// Returns (discovered_deps, discovered_store_paths) where:
 /// - discovered_deps: DerivedFiles that need to be encoded and added to NIX_NINJA_INPUTS
@@ -1527,6 +1573,21 @@ mod tests {
         for (cmdline, expected) in cases {
             assert_eq!(normalize_parent_dirs(cmdline), expected);
         }
+    }
+
+    #[test]
+    fn derivation_name_is_the_first_output_file_name() {
+        let outputs = [PathBuf::from("src/CMakeFiles/t.dir/index.cpp.o")];
+        let names = [normalize_output("src/CMakeFiles/t.dir/index.cpp.o")];
+        assert_eq!(derivation_name(&outputs, &names), "index.cpp.o");
+        let outputs = [PathBuf::from(".hidden file#1")];
+        assert_eq!(derivation_name(&outputs, &[]), "hidden_file_1");
+        let long = format!("{}.o", "x".repeat(150));
+        let outputs = [PathBuf::from(&long)];
+        let names = [normalize_output(&long)];
+        let name = derivation_name(&outputs, &names);
+        assert!(name.ends_with("x.o"));
+        assert_eq!(name.len() + 1 + names[0].len(), MAX_STORE_PATH_NAME_LEN);
     }
 
     #[test]
