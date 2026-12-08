@@ -23,3 +23,4 @@ pub fn read_passed_list(name: &str) -> anyhow::Result<String> {
     Ok(std::env::var(name).unwrap_or_default())
 }
 pub mod patchelf;
+pub mod summary;

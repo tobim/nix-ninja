@@ -3,6 +3,7 @@ use clap::Parser;
 use harmonia_store_path::StoreDir;
 use nix_ninja_task::derived_file::{create_symlinks, DerivedFile};
 use nix_ninja_task::patchelf;
+use nix_ninja_task::summary::StepSummary;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -159,16 +160,19 @@ fn main() -> Result<()> {
         )?;
     }
 
-    let mut summary = format!("{label}: {:.1} s", started.elapsed().as_secs_f64());
-    if let Some(bytes) = peak_rss_of_children() {
-        summary.push_str(&format!(", {} peak RSS", format_bytes(bytes)));
-    }
-    println!("{summary}");
+    // Only the measurements, for `nix-ninja-log` to show. Nix already names
+    // the step in front of each line.
+    let summary = StepSummary {
+        output: label,
+        seconds: started.elapsed().as_secs_f64(),
+        peak_rss: peak_rss_of_children(),
+    };
+    println!("{}", summary.to_line());
     Ok(())
 }
 
-/// What a step builds, for the build log: the build path of its first output,
-/// with a count of the others.
+/// What a step builds, for its summary and the message when it fails: the
+/// build path of its first output, with a count of the others.
 fn step_label(outputs: &[DerivedFile], materialize: Option<&Path>) -> String {
     match outputs {
         [] => materialize.map_or_else(|| "step".to_string(), |dir| dir.display().to_string()),
@@ -193,16 +197,6 @@ fn peak_rss_of_children() -> Option<u64> {
     } else {
         max_rss * 1024
     })
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const MIB: f64 = 1024.0 * 1024.0;
-    let mib = bytes as f64 / MIB;
-    if mib < 1024.0 {
-        format!("{mib:.0} MiB")
-    } else {
-        format!("{:.1} GiB", mib / 1024.0)
-    }
 }
 
 /// Copies a directory tree, keeping symlinks and making everything writable,

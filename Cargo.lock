@@ -1381,6 +1381,7 @@ dependencies = [
  "harmonia-store-derivation",
  "harmonia-store-path",
  "libc",
+ "serde_json",
 ]
 
 [[package]]
