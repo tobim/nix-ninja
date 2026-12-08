@@ -51,6 +51,10 @@ pub fn fix_rpaths(store_dir: &Path, outputs: &[DerivedFile]) -> Result<()> {
 /// Rewrites the RPATH of the ELF files below `root`, an installation that
 /// a command copied the outputs of build steps into.
 ///
+/// Only files that are, or are below, one of `copied` change: the copies of
+/// the outputs of build steps. Other files, such as executables the
+/// installation copied from elsewhere in the store, stay as they are.
+///
 /// A library the installation contains is found next to the file that needs
 /// it. Entries for the outputs of build steps, `step_outputs`, are dropped
 /// unless a library is found nowhere else. All other store entries are
@@ -58,6 +62,7 @@ pub fn fix_rpaths(store_dir: &Path, outputs: &[DerivedFile]) -> Result<()> {
 pub fn fix_installed_rpaths(
     store_dir: &Path,
     root: &Path,
+    copied: &[PathBuf],
     step_outputs: &HashSet<OsString>,
 ) -> Result<()> {
     let mut elf_files = Vec::new();
@@ -70,7 +75,8 @@ pub fn fix_installed_rpaths(
                 .or_insert_with(|| relative.clone());
         }
         let metadata = fs::symlink_metadata(&entry)?;
-        if metadata.is_file() && is_elf_dynamic(&entry)? {
+        let is_copied = copied.iter().any(|path| entry.starts_with(path));
+        if is_copied && metadata.is_file() && is_elf_dynamic(&entry)? {
             elf_files.push(relative);
         }
     }

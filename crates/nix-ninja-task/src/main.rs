@@ -3,7 +3,9 @@ use clap::Parser;
 use harmonia_store_path::StoreDir;
 use nix_ninja_task::derived_file::{create_symlinks, DerivedFile};
 use nix_ninja_task::patchelf;
+use std::collections::HashSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -90,7 +92,7 @@ fn main() -> Result<()> {
 
     // The store paths of the inputs, which are the outputs of other steps or
     // source files. An installation must not need them.
-    let input_store_paths: std::collections::HashSet<std::ffi::OsString> = inputs
+    let input_store_paths: HashSet<OsString> = inputs
         .iter()
         .filter_map(|input| {
             let path = input.absolute_path(&cli.store_dir);
@@ -141,8 +143,20 @@ fn main() -> Result<()> {
 
     if let Some(dir) = &cli.materialize {
         let root = fs::canonicalize(dir)?;
-        materialize_store_symlinks(cli.store_dir.to_path(), &root, &root)?;
-        patchelf::fix_installed_rpaths(cli.store_dir.to_path(), &root, &input_store_paths)?;
+        let mut copied_inputs = Vec::new();
+        materialize_store_symlinks(
+            cli.store_dir.to_path(),
+            &root,
+            &root,
+            &input_store_paths,
+            &mut copied_inputs,
+        )?;
+        patchelf::fix_installed_rpaths(
+            cli.store_dir.to_path(),
+            &root,
+            &copied_inputs,
+            &input_store_paths,
+        )?;
     }
 
     let mut summary = format!("{label}: {:.1} s", started.elapsed().as_secs_f64());
@@ -222,7 +236,16 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
 /// Inputs are symlinks into the store, and tools like `cmake --install` copy
 /// a symlink as a symlink. The result must contain the files themselves.
 /// Symlinks within `root`, such as `libfoo.so -> libfoo.so.1`, stay.
-fn materialize_store_symlinks(store_dir: &Path, root: &Path, dir: &Path) -> Result<()> {
+///
+/// Adds the copies of files from `inputs`, the store paths of the step's
+/// inputs, to `copied_inputs`.
+fn materialize_store_symlinks(
+    store_dir: &Path,
+    root: &Path,
+    dir: &Path,
+    inputs: &HashSet<OsString>,
+    copied_inputs: &mut Vec<PathBuf>,
+) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let metadata = fs::symlink_metadata(&path)?;
@@ -239,8 +262,16 @@ fn materialize_store_symlinks(store_dir: &Path, root: &Path, dir: &Path) -> Resu
             } else {
                 fs::copy(&target, &path)?;
             }
+            let from_input = target
+                .strip_prefix(store_dir)
+                .ok()
+                .and_then(|relative| relative.components().next())
+                .is_some_and(|name| inputs.contains(name.as_os_str()));
+            if from_input {
+                copied_inputs.push(path);
+            }
         } else if metadata.is_dir() {
-            materialize_store_symlinks(store_dir, root, &path)?;
+            materialize_store_symlinks(store_dir, root, &path, inputs, copied_inputs)?;
         }
     }
     Ok(())
