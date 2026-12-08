@@ -9,5 +9,6 @@ license = "MIT"
 anyhow = "1.0"
 clap = { version = "4.4", features = ["derive", "env"] }
 elf = "0.8"
+libc = "0.2"
 harmonia-store-derivation = { workspace = true }
 harmonia-store-path = { workspace = true }

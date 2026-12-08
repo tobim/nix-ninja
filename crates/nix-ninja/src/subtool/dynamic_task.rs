@@ -20,7 +20,6 @@ pub fn run(store_dir: &StoreDir, targets: Vec<String>) -> Result<()> {
 
     let drv_json = fs::read_to_string(input_drv)?;
     let mut drv: Derivation = serde_json::from_str(&drv_json)?;
-    println!("nix-ninja-dynamic-task: Processing derivation {}", drv.name);
 
     let rpc_client = Arc::new(BuilderRpcClient::connect_from_env()?);
 
@@ -39,18 +38,6 @@ pub fn run(store_dir: &StoreDir, targets: Vec<String>) -> Result<()> {
         store_dir,
     )?;
 
-    // Print discovery results
-    if !new_deps.is_empty() {
-        for dep in &new_deps {
-            println!(
-                "nix-ninja-dynamic-task: Discovered dependency: {}",
-                dep.derived_path.root_path()
-            );
-        }
-    } else {
-        println!("nix-ninja-dynamic-task: No new dependencies discovered");
-    }
-
     let drv_path = rpc_client.add_drv_to_store(store_dir, &drv)?;
 
     rpc_client.submit_output(
@@ -58,7 +45,7 @@ pub fn run(store_dir: &StoreDir, targets: Vec<String>) -> Result<()> {
         &OutputName::default(),
     )?;
 
-    println!("nix-ninja-dynamic-task: Added derivation to store: {drv_path}");
+    println!("{}: discovered {} dependencies", drv.name, new_deps.len());
     Ok(())
 }
 

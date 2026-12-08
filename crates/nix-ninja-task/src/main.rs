@@ -8,6 +8,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(author, disable_version_flag = true)]
@@ -20,7 +21,7 @@ pub struct Cli {
     #[arg(long = "build-dir", default_value = nix_ninja_task::TASK_BUILD_DIR)]
     pub build_dir: PathBuf,
 
-    /// Optional build target description.
+    /// Optional build target description, printed when the command fails.
     #[arg(long)]
     pub description: Option<String>,
 
@@ -50,6 +51,7 @@ pub struct Cli {
 }
 
 fn main() -> Result<()> {
+    let started = Instant::now();
     let cli = Cli::parse();
 
     if let Some(source) = &cli.source {
@@ -58,11 +60,6 @@ fn main() -> Result<()> {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("build directory has no parent"))?;
         copy_tree(source, parent)?;
-        println!(
-            "nix-ninja-task: Copied {} to {}",
-            source.display(),
-            parent.display()
-        );
     }
 
     fs::create_dir_all(&cli.build_dir)?;
@@ -108,10 +105,6 @@ fn main() -> Result<()> {
     // references remain valid.
     // Inputs may replace files of a copied source tree.
     create_symlinks(&cli.build_dir, &cli.store_dir, inputs, cli.source.is_some())?;
-    println!(
-        "nix-ninja-task: Setup source directory in {}",
-        cli.build_dir.display()
-    );
 
     // Outputs are written to the same directory structure as the build
     // directory because if the output is a shared library the filename must
@@ -119,15 +112,18 @@ fn main() -> Result<()> {
     // binary's RUNPATH.
     create_output_dirs(&outputs)?;
 
-    if let Some(desc) = cli.description {
-        println!("nix-ninja-task: {desc}");
-    }
+    let label = step_label(&outputs, cli.materialize.as_deref());
 
-    // Spawn cmdline process via sh like ninja upstream does.
-    println!("nix-ninja-task: Running: /bin/sh -c \"{}\"", cli.cmdline);
+    // Spawn cmdline process via sh like ninja upstream does. Only its own
+    // output and a summary line reach the build log, unless it fails.
     let exit_code = spawn_process(&cli.cmdline)?;
     if exit_code != 0 {
-        println!("nix-ninja-task: Failed with exit code {exit_code}");
+        eprintln!("FAILED: {label}");
+        if let Some(desc) = &cli.description {
+            eprintln!("{desc}");
+        }
+        eprintln!("{}", cli.cmdline);
+        eprintln!("exited with code {exit_code}");
         std::process::exit(exit_code);
     }
 
@@ -141,10 +137,6 @@ fn main() -> Result<()> {
     // ninja build rules can have implicit outputs that we have no way of
     // knowing. For example, a custom command that doesn't leverage the `$out`
     // implicit variable in the ninja evaluation context.
-    println!(
-        "nix-ninja-task: Finished! Copying {} build outputs to derivation output paths",
-        outputs.len(),
-    );
     copy_outputs_to_placeholders(&cli.store_dir, &outputs)?;
 
     if let Some(dir) = &cli.materialize {
@@ -153,7 +145,50 @@ fn main() -> Result<()> {
         patchelf::fix_installed_rpaths(cli.store_dir.to_path(), &root, &input_store_paths)?;
     }
 
+    let mut summary = format!("{label}: {:.1} s", started.elapsed().as_secs_f64());
+    if let Some(bytes) = peak_rss_of_children() {
+        summary.push_str(&format!(", {} peak RSS", format_bytes(bytes)));
+    }
+    println!("{summary}");
     Ok(())
+}
+
+/// What a step builds, for the build log: the build path of its first output,
+/// with a count of the others.
+fn step_label(outputs: &[DerivedFile], materialize: Option<&Path>) -> String {
+    match outputs {
+        [] => materialize.map_or_else(|| "step".to_string(), |dir| dir.display().to_string()),
+        [only] => only.build_path.display().to_string(),
+        [first, rest @ ..] => format!("{} (+{} more)", first.build_path.display(), rest.len()),
+    }
+}
+
+/// The largest resident set size of any process the command started, which
+/// includes the processes those started, as long as they were waited for.
+fn peak_rss_of_children() -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` only writes the struct it gets a pointer to.
+    if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `getrusage` succeeded, so it filled the struct.
+    let max_rss = u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).ok()?;
+    // Linux reports kibibytes, macOS bytes.
+    Some(if cfg!(target_os = "macos") {
+        max_rss
+    } else {
+        max_rss * 1024
+    })
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib < 1024.0 {
+        format!("{mib:.0} MiB")
+    } else {
+        format!("{:.1} GiB", mib / 1024.0)
+    }
 }
 
 /// Copies a directory tree, keeping symlinks and making everything writable,
@@ -226,10 +261,6 @@ fn create_missing_outputs(outputs: &[DerivedFile]) -> Result<()> {
         if fs::symlink_metadata(path).is_ok() {
             fs::remove_file(path)?;
         }
-        println!(
-            "nix-ninja-task: The command didn't produce {}, creating it empty",
-            path.display()
-        );
         fs::write(path, b"")?;
     }
     Ok(())

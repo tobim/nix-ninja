@@ -43,9 +43,7 @@ pub fn fix_rpaths(store_dir: &Path, outputs: &[DerivedFile]) -> Result<()> {
         for dir in elf.resolve_needed(store_dir, path, &entries)? {
             push_unique(&mut entries, Entry::Store(dir));
         }
-        if elf.apply(path, location, &entries, true)? {
-            println!("nix-ninja-task: Fixed RPATH for {}", path.display());
-        }
+        elf.apply(path, location, &entries, true)?;
     }
     Ok(())
 }
@@ -113,9 +111,7 @@ pub fn fix_installed_rpaths(
         }
 
         make_writable(&path)?;
-        if elf.apply(&path, &location, &entries, false)? {
-            println!("nix-ninja-task: Fixed RPATH for {}", location.display());
-        }
+        elf.apply(&path, &location, &entries, false)?;
     }
     Ok(())
 }

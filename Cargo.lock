@@ -1380,6 +1380,7 @@ dependencies = [
  "elf",
  "harmonia-store-derivation",
  "harmonia-store-path",
+ "libc",
 ]
 
 [[package]]
