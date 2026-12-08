@@ -317,22 +317,22 @@ fn walk(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-// Check if this is an executable or shared library that can have RPATH.
-// Skip object files (.o) or non-ELF files.
+/// Whether `path` is a dynamically linked executable or shared library, the
+/// only kind of file that has an RPATH. Object files, statically linked
+/// executables and files that aren't ELF have none.
 fn is_elf_dynamic(path: &Path) -> Result<bool> {
     let data = fs::read(path)?;
-
-    let elf = match ElfBytes::<AnyEndian>::minimal_parse(&data) {
-        Ok(elf) => elf,
-        Err(_) => return Ok(false), // Not a valid ELF file
+    let Ok(elf) = ElfBytes::<AnyEndian>::minimal_parse(&data) else {
+        return Ok(false);
     };
-
-    // Only process executables (ET_EXEC) and shared libraries (ET_DYN)
-    // Skip object files (ET_REL) as they don't have RPATH
-    match elf.ehdr.e_type {
-        elf::abi::ET_EXEC | elf::abi::ET_DYN => Ok(true),
-        _ => Ok(false),
+    if !matches!(elf.ehdr.e_type, elf::abi::ET_EXEC | elf::abi::ET_DYN) {
+        return Ok(false);
     }
+    Ok(elf.segments().is_some_and(|segments| {
+        segments
+            .iter()
+            .any(|segment| segment.p_type == elf::abi::PT_DYNAMIC)
+    }))
 }
 
 fn get_rpath(elf_path: &Path) -> Result<Vec<String>> {
