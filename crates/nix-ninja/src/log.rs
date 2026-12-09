@@ -313,7 +313,6 @@ mod tests {
     fn shown(format: &Format, name: &str, seconds: f64) -> String {
         let prefix = format!("{name}> ");
         let summary = StepSummary {
-            output: format!("dir/{name}"),
             seconds,
             peak_rss: Some(GIB * 17 / 10),
         };

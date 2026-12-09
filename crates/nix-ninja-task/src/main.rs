@@ -163,7 +163,6 @@ fn main() -> Result<()> {
     // Only the measurements, for `nix-ninja-log` to show. Nix already names
     // the step in front of each line.
     let summary = StepSummary {
-        output: label,
         seconds: started.elapsed().as_secs_f64(),
         peak_rss: peak_rss_of_children(),
     };
