@@ -20,7 +20,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     env, fs,
     ops::Deref,
     path::{Path, PathBuf},
@@ -484,7 +484,7 @@ impl Runner {
             }
         }
         let mut resolved: Vec<DerivedFile> = resolved.into_values().collect();
-        resolved.sort();
+        resolved.sort_by(|a, b| a.build_path.cmp(&b.build_path));
 
         for fid in build.outs() {
             if resolved.is_empty() {
@@ -602,7 +602,7 @@ impl Runner {
         }
 
         let mut inputs: Vec<DerivedFile> = input_set.into_values().collect();
-        inputs.sort();
+        inputs.sort_by(|a, b| a.build_path.cmp(&b.build_path));
 
         // Extract store paths from cmdline and add pre-extracted wrapper store paths
         let mut input_srcs = vec![self.environment.clone()];
@@ -703,14 +703,17 @@ fn build_task_derivation(
         .insert(SingleDerivedPath::Opaque(tools.patchelf.clone()));
 
     // Add all ninja build inputs.
-    let mut input_set: HashSet<String> = HashSet::new();
+    // Ordered by build path: an input's store path is a placeholder until Nix
+    // resolves the derivation, which keeps the order. Ordering by placeholder
+    // would change the resolved derivation whenever an input's derivation
+    // changes, even when its output stays the same.
+    let mut input_set: BTreeSet<(PathBuf, String)> = BTreeSet::new();
     for input in &task.inputs {
         // Declare input for derivation.
         drv.inputs.insert(input.derived_path.clone());
 
         // Encode input for nix-ninja-task.
-        let encoded = &input.to_encoded(&task.store_dir);
-        input_set.insert(encoded.clone());
+        input_set.insert((input.build_path.clone(), input.to_encoded(&task.store_dir)));
     }
 
     // Handle when rule's dep = gcc, which means we need to find all the
@@ -760,16 +763,14 @@ fn build_task_derivation(
                     continue;
                 }
 
-                input_set.insert(encoded);
+                input_set.insert((derived_file.build_path.clone(), encoded));
                 drv.inputs.insert(derived_file.derived_path.clone());
                 discovered_inputs.push(derived_file);
             }
         }
     }
 
-    // Sort NIX_NINJA_INPUTS to ensure determinism.
-    let mut inputs: Vec<String> = input_set.into_iter().collect();
-    inputs.sort();
+    let inputs: Vec<String> = input_set.into_iter().map(|(_, encoded)| encoded).collect();
 
     drv.env.insert(
         b"NIX_NINJA_INPUTS"[..].into(),
@@ -881,11 +882,13 @@ fn build_dynamic_task_derivation(
     }
 
     // Encode built inputs for NIX_NINJA_INPUTS so dynamic task can process them
-    let mut inputs: Vec<String> = built_inputs
+    // Ordered by build path, as in a task's derivation.
+    let mut inputs: Vec<(&PathBuf, String)> = built_inputs
         .iter()
-        .map(|input| input.to_encoded(store_dir))
+        .map(|input| (&input.build_path, input.to_encoded(store_dir)))
         .collect();
     inputs.sort();
+    let inputs: Vec<String> = inputs.into_iter().map(|(_, encoded)| encoded).collect();
     drv.env.insert(
         b"NIX_NINJA_INPUTS"[..].into(),
         inputs.join(" ").into_bytes().into(),
