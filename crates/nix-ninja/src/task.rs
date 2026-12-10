@@ -121,6 +121,8 @@ pub struct Runner {
     /// Outputs of phony builds, each resolved to the files it stands for.
     pub phony_files: HashMap<FileId, Vec<DerivedFile>>,
     build_dir_inputs: HashMap<FileId, DerivedFile>,
+    /// The build paths of the outputs of link steps, such as executables.
+    linked_outputs: HashSet<PathBuf>,
 
     tx: mpsc::Sender<BuildResult>,
     /// Limits how many steps are written at once.
@@ -201,6 +203,7 @@ impl Runner {
                 std::thread::available_parallelism().map_or(4, |n| n.get() + 1),
             )),
             build_dir_inputs: HashMap::new(),
+            linked_outputs: HashSet::new(),
             tx,
             rx,
             tools,
@@ -515,10 +518,16 @@ impl Runner {
         // reads an order-only input only if it includes it, which needs a
         // header. Leaving out the others, such as a generated source of the
         // same target, keeps the step's derivation the same when they change.
+        // A step that links produces no header, even without an extension,
+        // such as an executable that CMake orders before the objects of a
+        // target depending on it.
         let reads_only_headers = build.deps.as_deref() == Some("gcc");
         for fid in &build.ordering_ins()[build.dirtying_ins().len()..] {
             for input in self.resolve_input(files, *fid)? {
-                if reads_only_headers && !may_be_header(&input.build_path) {
+                if reads_only_headers
+                    && (!may_be_header(&input.build_path)
+                        || self.linked_outputs.contains(&input.build_path))
+                {
                     continue;
                 }
                 input_set.entry(input.build_path.clone()).or_insert(input);
@@ -530,6 +539,7 @@ impl Runner {
                 explicit_inputs.insert(input.build_path);
             }
         }
+        let links = explicit_inputs.iter().any(|path| is_link_input(path));
 
         // CMake also declares outputs by their absolute path, for example
         // `build gen.h | /abs/build/gen.h`. Tasks run in another directory, so
@@ -547,6 +557,9 @@ impl Runner {
                 outputs.push(path.clone());
             }
             output_paths.push((*fid, path));
+        }
+        if links {
+            self.linked_outputs.extend(outputs.iter().cloned());
         }
 
         // Meson resolves `files(...)` in custom_target commands to absolute
@@ -1304,6 +1317,14 @@ fn may_be_header(path: &Path) -> bool {
         .is_none_or(|extension| EXTENSIONS.contains(&extension))
 }
 
+/// Whether a step that takes `path` as an explicit input links: an object
+/// file or a static library.
+fn is_link_input(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| ["o", "obj", "a", "lib"].contains(&extension))
+}
+
 /// Rewrites absolute paths into the build directory and its parent, the source
 /// directory, to the same paths below `task_build_dir`.
 fn relocate_cmdline(cmdline: &str, build_dir: &Path, task_build_dir: &Path) -> String {
@@ -1621,6 +1642,16 @@ mod tests {
         }
         for path in ["src/config.cpp", "a.whl", "compile_commands.json", "x.o"] {
             assert!(!may_be_header(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn is_link_input_matches_objects_and_static_libraries() {
+        for path in ["t.dir/main.cpp.o", "main.obj", "libx.a", "x.lib"] {
+            assert!(is_link_input(Path::new(path)), "{path}");
+        }
+        for path in ["main.cpp", "gen/stamp", "libx.so", "x.hpp"] {
+            assert!(!is_link_input(Path::new(path)), "{path}");
         }
     }
 
