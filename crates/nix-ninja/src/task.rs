@@ -147,7 +147,10 @@ impl Runner {
 
         let mut wrapper_vars = HashMap::new();
         for (key, value) in env::vars() {
+            // NIX_CFLAGS_LINK carries the flags the wrapper adds when it
+            // links, such as `-fuse-ld=mold` from `useMoldLinker`.
             if key.starts_with("NIX_CFLAGS_COMPILE")
+                || key.starts_with("NIX_CFLAGS_LINK")
                 || key.starts_with("NIX_LDFLAGS")
                 || key.starts_with("NIX_CC_WRAPPER")
                 || key.starts_with("NIX_BINTOOLS_WRAPPER")
